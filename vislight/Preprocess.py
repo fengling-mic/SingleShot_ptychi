@@ -43,7 +43,7 @@ import tifffile
 ##########################################################################
 
 data_root  = Path(r"\\micdata\data3\fengling\date_Laserlab")  # /mnt/micdata3/fengling/date_Laserlab on Linux
-scan_name  = "20261113_FoV3mm_500umstp_zp_2ms_pos2"
+scan_name  = "20261208_FoV3mm_500umstp_rpz_2ms"
 bg_name    = "20261113_FoV4mm_500umstp_50mmLens_2ms_bg"
 scan_dir   = data_root / scan_name
 bg_dir     = data_root / bg_name

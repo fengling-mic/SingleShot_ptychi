@@ -263,6 +263,9 @@ def _fwhm(coord, profile):
     return abs(xr - xl)
 
 
+_POLYGON_SIDES = {"triangle": 3, "pentagon": 5, "hexagon": 6}
+
+
 def aperture(X, Y, kind="disk", diameter=1.0, central_stop=0.0, aspect=1.0,
              edge_softness=0.0, min_edge=0.0):
     """Real-valued aperture transmission on the (X, Y) grid.
@@ -271,6 +274,10 @@ def aperture(X, Y, kind="disk", diameter=1.0, central_stop=0.0, aspect=1.0,
         "disk" / "circ" / "pinhole"   circular aperture of `diameter`
         "gauss"                       Gaussian, `diameter` = amplitude FWHM
         "rect" / "square"             square aperture of side `diameter`
+        "triangle" / "pentagon" / "hexagon"
+                                      regular polygon inscribed in a circle of
+                                      `diameter`, one vertex pointing to -y (up
+                                      in imshow)
         "annulus" / "zp" / "zoneplate"  disk with a central stop (0.3 by default)
         "slit"                        one-dimensional, open along x
     central_stop
@@ -296,6 +303,13 @@ def aperture(X, Y, kind="disk", diameter=1.0, central_stop=0.0, aspect=1.0,
         amp = _soft_step(X, diameter / 2, edge) * _soft_step(Ys, diameter / 2, edge)
     elif kind in ("slit",):
         amp = _soft_step(X, diameter / 2, edge)
+    elif kind in _POLYGON_SIDES:
+        # Polygon gauge: the largest projection onto the edge normals is the
+        # polygon's analogue of r, equal to the apothem on every edge.
+        n = _POLYGON_SIDES[kind]
+        normals = -np.pi / 2 + np.pi / n + 2 * np.pi * np.arange(n) / n
+        proj = np.max([X * np.cos(t) + Ys * np.sin(t) for t in normals], axis=0)
+        amp = _soft_step(proj, diameter / 2 * np.cos(np.pi / n), edge)
     elif kind in ("annulus", "ring", "zp", "zoneplate"):
         amp = _soft_step(r, diameter / 2, edge)
         central_stop = central_stop or 0.3
@@ -305,6 +319,21 @@ def aperture(X, Y, kind="disk", diameter=1.0, central_stop=0.0, aspect=1.0,
     if central_stop > 0:
         amp = amp * (1 - _soft_step(r, central_stop * diameter / 2, edge))
     return amp
+
+
+def aperture_diameter_for_area(kind, area):
+    """The `diameter` that gives `aperture(kind=...)` an open area of `area` (aspect 1, no
+    central stop), so differently shaped apertures can be compared at equal area: the
+    disk's diameter, the square's side, or the polygon's circumscribed diameter."""
+    kind = kind.lower()
+    if kind in ("disk", "circ", "pinhole"):
+        return 2 * np.sqrt(area / np.pi)
+    if kind in ("rect", "square", "kb"):
+        return np.sqrt(area)
+    if kind in _POLYGON_SIDES:
+        n = _POLYGON_SIDES[kind]
+        return 2 * np.sqrt(2 * area / (n * np.sin(2 * np.pi / n)))
+    raise ValueError(f"no area formula for aperture kind {kind!r}")
 
 
 def make_probe(
@@ -346,8 +375,10 @@ def make_probe(
     Parameters
     ----------
     kind, diameter, central_stop, aspect, edge_softness
-        The aperture, see `aperture()`. `diameter` defaults to 30% of the grid
-        in the sample plane, or 50% of the pupil in the pupil plane.
+        The aperture, see `aperture()` (disk, gauss, rect/square, triangle,
+        pentagon, hexagon, annulus, slit). `diameter` defaults to 30% of the
+        grid in the sample plane, or 50% of the pupil in the pupil plane;
+        `aperture_diameter_for_area` sizes different kinds to equal area.
     plane
         "sample" draws the aperture on the sample grid; "pupil" draws it on the
         optic and Fourier transforms to the focus (needs wavelength_m and a
@@ -1874,6 +1905,44 @@ def frc_crossing_px(freq_per_m, curve, threshold, shape, pixel_size_m):
     if crossing is None:
         return None
     return crossing * min(shape[-2:]) * pixel_size_m
+
+
+def add_scalebar(ax, n_px, pixel_size_m, bar_um=2.0, color="white", pad_frac=0.06,
+                 label=False, lw=3, fontsize=None, outline=None):
+    """Draw a horizontal scale bar in the bottom-right corner of an image axis
+    shown in raw pixel coordinates (no extent, origin="upper"). `label=True` writes
+    e.g. "1 µm" just above the bar; `outline` (a color) strokes bar and label so they
+    stay readable on light image areas. (Same bar as PlotPro_obj.py's, which can't be
+    imported: that file runs a script at import.)"""
+    from matplotlib import patheffects
+
+    bar_effects = text_effects = None
+    if outline is not None:
+        bar_effects = [patheffects.Stroke(linewidth=lw + 1.2, foreground=outline), patheffects.Normal()]
+        text_effects = [patheffects.withStroke(linewidth=1.5, foreground=outline)]
+    bar_px = bar_um * 1e-6 / pixel_size_m
+    x1 = n_px * (1 - pad_frac)
+    x0 = x1 - bar_px
+    y = n_px * (1 - pad_frac)
+    ax.plot([x0, x1], [y, y], color=color, lw=lw, solid_capstyle="butt", path_effects=bar_effects)
+    if label:
+        ax.text((x0 + x1) / 2, y - n_px * 0.025, f"{bar_um:g} µm", color=color,
+                ha="center", va="bottom", fontsize=fontsize, path_effects=text_effects)
+
+
+def complex_to_rgb(field, vmax=None, gamma=0.6):
+    """Domain coloring: hue = phase (-pi..pi), brightness = |field|.
+
+    gamma < 1 compresses the amplitude range so faint structure stays visible
+    next to a bright peak (use gamma=1 for linear amplitude, gamma=2 for
+    brightness proportional to intensity |field|**2). (Same as PlotPro_obj.py's,
+    which can't be imported: that file runs a script at import.)
+    """
+    if vmax is None:
+        vmax = np.abs(field).max()
+    amp = np.clip(np.abs(field) / (vmax + 1e-30), 0, 1) ** gamma
+    hue = (np.angle(field) + np.pi) / (2 * np.pi)
+    return hsv_to_rgb(np.stack([hue, np.ones_like(amp), amp], axis=-1))
 
 
 def plot_frc_rings(background_img, radii_px, labels=None, colors=None, title=None,
