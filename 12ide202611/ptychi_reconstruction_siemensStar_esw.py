@@ -26,8 +26,10 @@ import h5py
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
+from scipy.ndimage import map_coordinates
 
-from utils import center_crop_or_pad,show_ptychogram,make_probe,hermite_secondary_modes
+from utils import (center_crop_or_pad, show_ptychogram, make_probe, hermite_secondary_modes,
+                   fourier_resample, object_position_origin)
 
 import ptychi.api as api
 from ptychi.api.options.base import OptimizationPlan
@@ -45,29 +47,29 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 #%% ---------------------------------------------------------------- paths
 
-scan = "S0016"
-scan_initialGuess = "S0016"  # scan used to generate the initial guess (positions + probe)
+scan = "S4703"
+scan_initialGuess = "S4703"  # scan used to generate the initial guess (positions + probe)
 # On the beamline (Linux) the shares are /mnt/micdata2 and /mnt/micdata3;
 # here on Windows the same shares are \\micdata\data2 and \\micdata\data3.
 data_root = Path("/mnt/micdata2/12IDC/2026_Data/2026_3/04_ptycho")
 # data_root = Path(r"\\micdata\data2\12IDC\2026_Data\2026_3\01_piezo_test")
 
-dp_file = data_root / "preproc" / scan / "data_roi0_Ndp256_dp.hdf5"
-para_file = data_root / "preproc" / scan / "data_roi0_Ndp256_para.hdf5"
+dp_file = data_root / "preproc" / scan / "data_roi0_Ndp1024_dp.hdf5"
+para_file = data_root / "preproc" / scan / "data_roi0_Ndp1024_para.hdf5"
 
 # Previous Pty-Chi recon used as the source of positions and of the probe guess
 # (same file the fracPy script read). Set to None to start from the para file
 # positions and a synthesized probe instead.
-init_recon_file = (
-    data_root / "ptychi_recons" / scan_initialGuess
-    / "Ndp256_LSQML_c100_m0.25_gaussian_p5_opr1_pc0_esw" / "recon_Niter2500.h5"
-)
+# init_recon_file = (
+#     data_root / "ptychi_recons" / scan_initialGuess
+#     / "Ndp1024_LSQML_c20_m0.25_gaussian_p8_opr1_pc0" / "recon_Niter500.h5"
+# )
 
-# init_recon_file = None
+init_recon_file = None
 
 out_dir = Path("/mnt/micdata2/12IDC/2026_Data/2026_3/04_ptycho") / "ptychi_recons"
 # out_dir = Path(r"\\micdata\data3\fengling\2026_03_results") / "ptychi_recons"
-recon_dir_suffix = "_esw"            # appended to the folder name, e.g. "_v2" or "_pos"
+recon_dir_suffix = ""            # appended to the folder name, e.g. "_v2" or "_pos"
 
 #%% ---------------------------------------------------------------- read the parameters from the file
 with h5py.File(para_file, "r") as f:
@@ -81,7 +83,8 @@ with h5py.File(para_file, "r") as f:
 
 #%% ---------------------------------------------------------------- geometry & knobs
 
-n_dp = 256                          # detector crop
+n_dp = 512                          # detector crop
+energy_kev = 13.5
 wavelength_m = 1.24e-9 / energy_kev # trasfer from keV to meters         
 det_pixel_m = 172e-6                # fracPy exampleData.dxd
 det_dist_m = detector_distance_m    # fracPy exampleData.zo
@@ -90,10 +93,11 @@ far_field = True                    # fracPy propagatorType 'Fraunhofer'
 # fracPy fixed dxo = dxp = 1.76e-8; that is exactly the far-field sampling below.
 pixel_size_m = wavelength_m * det_dist_m / (n_dp * det_pixel_m)
 
-n_probe_modes = 10                # fracPy reconstruction.npsm, mix-state modes
-n_opr_modes = 1                  # variable probe (OPR); 1 disables it
+n_probe_modes = 8                # fracPy reconstruction.npsm, mix-state modes
+n_opr_modes = 1                  # variable probe (OPR); 1 disables it. 4 = the init_recon_file's
+                                 # (main + 3 eigenmodes, a median 57% of its per-position power)
 probe_diameter_m = 3.95e-6       # only used when no probe comes from init_recon_file, works as entrance pupil
-probe_init_type = "rect"         # "disk" or "gaussian" (only used when no probe comes from init_recon_file)
+probe_init_type = "disk"         # "disk" or "gaussian" (only used when no probe comes from init_recon_file)
 
 # Speckle in the synthesized initial probe, set to resemble the probe in the
 # init_recon_file recon above. Measured from probe[0, 0] of that file (OPR mode
@@ -129,16 +133,16 @@ probe_mode_rotation_deg = 0
 
 object_padding_px = 100          # extra object buffer around the scan bounding box
 
-num_epochs = 1000
-save_freq_iterations = 500       # write a recon_Niter*.h5 snapshot every N epochs
-batch_size = 100                 # the number of scan positions
+num_epochs = 5000
+save_freq_iterations = 1000       # write a recon_Niter*.h5 snapshot every N epochs
+batch_size = 20                 # the number of scan positions
 batching_mode = api.BatchingModes.COMPACT
 noise_model = api.NoiseModels.GAUSSIAN  # fracPy params.noiseModel
 momentum_gain = 0.25              # fracPy params.momentumAcceleration
 
 object_start = 0                 # epoch at which the object starts updating
-probe_start = 200                  # epoch at which the probe starts updating
-opr_start = 800                   # None disables OPR weight optimization
+probe_start = 100                  # epoch at which the probe starts updating
+opr_start = 4000                   # None disables OPR weight optimization
 position_start = None              # None disables position correction (fracPy pcPIE)
 orthogonalization_stride = 5     # fracPy params.orthogonalizationFrequency
 position_update_limit_px = 20.0
@@ -205,12 +209,32 @@ prior = {}
 if init_recon_file is not None:
     with h5py.File(init_recon_file, "r") as f:
         print(f"keys in {init_recon_file.name}: {list(f.keys())}")
-        # prior["object"] = np.asarray(f["object"][()]).view(np.complex64)
+        prior["object"] = np.asarray(f["object"][()]).view(np.complex64)
         prior["probe"] = np.asarray(f["probe"][()]).view(np.complex64)
         # prior["positions_px"] = np.asarray(f["positions_px"][()], dtype=np.float64)
+        prior["opr_weights"] = np.asarray(f["opr_mode_weights"][()], dtype=np.float32)
+        prior["pixel_size_m"] = float(f["obj_pixel_size_m"][()])
+
+    # The prior lives on its own grid: same FOV (lambda z / dx_det), but n_prior pixels across,
+    # so its pixels are prior_scale times ours (an Ndp512 recon on this Ndp1024 grid: 2x).
+    # Positions, probe and object are all in those pixels and all get rescaled below.
+    n_prior = prior["probe"].shape[-1]
+    prior_scale = prior["pixel_size_m"] / pixel_size_m
+    assert np.isclose(prior_scale, n_dp / n_prior, rtol=1e-3), (
+        f"prior pixel {prior['pixel_size_m'] * 1e9:.3f} nm at Ndp{n_prior} does not cover the same "
+        f"FOV as {pixel_size_m * 1e9:.3f} nm at Ndp{n_dp}"
+    )
+    print(f"prior grid Ndp{n_prior}, {prior['pixel_size_m'] * 1e9:.3f} nm -> "
+          f"Ndp{n_dp}, {pixel_size_m * 1e9:.3f} nm (x{prior_scale:.4f})")
 
 if "positions_px" in prior:
-    positions_px = prior["positions_px"].copy()
+    # The prior's positions are already in Pty-Chi's frame (origin = object buffer centre)
+    # and registered to the prior object: rescale them, but never re-centre or flip them, or
+    # they slide off that object. The (s - 1) / 2 term: fourier_resample below keeps sample 0
+    # fixed, so new probe pixel s*i holds old pixel i, while Pty-Chi puts the probe centre at
+    # (N - 1) / 2 on either grid.
+    s = prior_scale
+    positions_px = prior["positions_px"] * s + (s - 1) / 2
 else:
     with h5py.File(para_file, "r") as f:
         print(f"keys in {para_file.name}: {list(f.keys())}")
@@ -218,24 +242,26 @@ else:
         ppy = np.asarray(f["ppY"][()], dtype=np.float64).squeeze()
     positions_px = np.stack((ppy, ppx), axis=-1) / pixel_size_m
 
-if swap_position_axes:
-    positions_px = positions_px[:, ::-1].copy()
-if flip_positions_y:
-    positions_px[:, 0] = -positions_px[:, 0]
-if flip_positions_x:
-    positions_px[:, 1] = -positions_px[:, 1]
+    if swap_position_axes:
+        positions_px = positions_px[:, ::-1].copy()
+    if flip_positions_y:
+        positions_px[:, 0] = -positions_px[:, 0]
+    if flip_positions_x:
+        positions_px[:, 1] = -positions_px[:, 1]
 
-# Pty-Chi maps position (0, 0) to the center of the object buffer
-# (object_options.determine_position_origin_coords_by), so keep the scan centered.
-positions_px = positions_px - positions_px.mean(axis=0, keepdims=True)
+    # Pty-Chi maps position (0, 0) to the center of the object buffer
+    # (object_options.determine_position_origin_coords_by), so keep the scan centered.
+    positions_px = positions_px - positions_px.mean(axis=0, keepdims=True)
 
 assert len(positions_px) == len(patterns), (
     f"{len(patterns)} patterns vs {len(positions_px)} positions"
 )
+_span_um = np.ptp(positions_px, axis=0) * pixel_size_m * 1e6
 print(
     f"{len(positions_px)} positions: "
     f"y [{positions_px[:, 0].min():.1f}, {positions_px[:, 0].max():.1f}] px, "
-    f"x [{positions_px[:, 1].min():.1f}, {positions_px[:, 1].max():.1f}] px"
+    f"x [{positions_px[:, 1].min():.1f}, {positions_px[:, 1].max():.1f}] px, "
+    f"scan {_span_um[0]:.2f} x {_span_um[1]:.2f} um"
 )
 
 plt.figure(figsize=(2, 2))
@@ -248,12 +274,20 @@ plt.show()
 #%% ---------------------------------------------------------------- initial probe
 
 if "probe" in prior:
-    probe = center_crop_or_pad(prior["probe"], n_dp)
+    # Same FOV on a different grid: resample the probe's spectrum, don't crop/pad the probe.
+    # center_crop_or_pad would put the Ndp512 pixel values on the 1024 grid, i.e. a beam half
+    # its real size. All incoherent and OPR modes are kept.
+    probe = fourier_resample(prior["probe"], n_dp)
     # Pty-Chi wants exactly (n_opr, n_modes, h, w); fold any extra leading axes
     # (e.g. a wavelength axis) into the OPR axis.
     probe = probe.reshape((-1,) + probe.shape[-3:])
-    # Only the dominant incoherent mode from the prior; the rest are rebuilt below.
-    probe = probe[:, :1]
+    # fourier_resample keeps pointwise values, and Pty-Chi's FourierPropagator is unnormalized,
+    # so the probe needs (n_prior / n_dp)^2 for an identical far field at every detector pixel
+    # both grids share. Only on the main OPR mode, though: Pty-Chi keeps the eigenmodes at unit
+    # RMS per pixel (normalize_eigenmodes, at every task.run, without touching the weights),
+    # so their share goes into the eigenmode weights below.
+    prior_probe_scale = (n_prior / n_dp) ** 2
+    probe[:1] *= prior_probe_scale
     probe = torch.as_tensor(np.ascontiguousarray(probe), dtype=get_default_complex_dtype())
     print(f"probe from {init_recon_file.name}: {tuple(probe.shape)}")
 else:
@@ -332,8 +366,18 @@ for i, ax in enumerate(np.atleast_1d(axes)):
     ax.set_xticks([]), ax.set_yticks([])
 plt.show()
 
-probe = torch.as_tensor(rescale_probe(probe, patterns), dtype=get_default_complex_dtype())
+# A prior probe is already at the right scale (see above; checked against the data on valid
+# pixels to ~1%). rescale_probe would redo it from OPR mode 0 alone, ignoring the eigenmodes.
+if "probe" not in prior:
+    probe = torch.as_tensor(rescale_probe(probe, patterns), dtype=get_default_complex_dtype())
 opr_weights = generate_initial_opr_mode_weights(len(positions_px), probe.shape[0], probe=probe)
+if "opr_weights" in prior:
+    # The prior's per-position weights go with its OPR modes: column 0 is its intensity
+    # correction, 1.. the eigenmode weights, which carry the grid change's probe scale.
+    # OPR modes beyond the prior's keep the fresh init.
+    n_keep = min(probe.shape[0], prior["opr_weights"].shape[1])
+    opr_weights[:, :n_keep] = torch.as_tensor(prior["opr_weights"][:, :n_keep])
+    opr_weights[:, 1:n_keep] *= prior_probe_scale
 print(f"probe: {tuple(probe.shape)} (n_opr, n_modes, h, w)")
 
 #%% ---------------------------------------------------------------- initial object
@@ -436,16 +480,25 @@ object_shape = get_suggested_object_size(positions_px, probe.shape[-2:], extra=o
 
 if "object" in prior:
     # Pty-Chi puts position (0, 0) at round(N/2) - 0.5 of each buffer axis
-    # (determine_position_origin_coords_by = SUPPORT). Never crop the prior; grow the
-    # buffer if this scan needs more room, padding with unit transmission so the
-    # prior's origin lands exactly on the new one (odd sizes included).
+    # (determine_position_origin_coords_by = SUPPORT, utils.object_position_origin). Resample
+    # the prior onto this grid about those origins -- new pixel j sits at
+    # i = o_old + (j - o_new) / s in the prior -- so it stays registered to the rescaled
+    # positions. Never crop the prior; grow the buffer if this scan needs more room, with unit
+    # transmission outside it. At s = 1 this is the plain centred pad (odd sizes included).
+    s = prior_scale
     prior_obj = prior["object"].reshape((-1,) + prior["object"].shape[-2:])[0]
-    object_shape = tuple(max(s, p) for s, p in zip(object_shape, prior_obj.shape))
-    pad = []
-    for m, n in zip(object_shape, prior_obj.shape):
-        before = round(m / 2) - round(n / 2)
-        pad.append((before, m - n - before))
-    prior_obj = np.pad(prior_obj, pad, constant_values=1)
+    object_shape = tuple(
+        max(m, int(np.ceil(n * s))) for m, n in zip(object_shape, prior_obj.shape)
+    )
+    o_old = object_position_origin(prior_obj.shape)
+    o_new = object_position_origin(object_shape)
+    coords = np.stack(np.meshgrid(
+        o_old[0] + (np.arange(object_shape[0]) - o_new[0]) / s,
+        o_old[1] + (np.arange(object_shape[1]) - o_new[1]) / s,
+        indexing="ij",
+    ))
+    prior_obj = (map_coordinates(prior_obj.real, coords, order=3, cval=1.0)
+                 + 1j * map_coordinates(prior_obj.imag, coords, order=3, cval=0.0))
     obj = torch.as_tensor(prior_obj[None], dtype=get_default_complex_dtype())  # (n_slices, h, w)
     print(f"object from {init_recon_file.name}: {tuple(obj.shape)}")
 else:
@@ -460,7 +513,9 @@ axes[0].imshow(np.abs(obj[0].numpy()), cmap="gray")
 axes[0].set_title("initial object magnitude")
 axes[1].imshow(np.angle(obj[0].numpy()), cmap="gray")
 axes[1].set_title("initial object phase")
+_origin = object_position_origin(obj.shape)
 for ax in axes:
+    ax.plot(positions_px[:, 1] + _origin[1], positions_px[:, 0] + _origin[0], "r.", ms=1)
     ax.set_aspect("equal")
 plt.tight_layout()
 plt.show()
@@ -490,7 +545,11 @@ options.reconstructor_options.momentum_acceleration_gain = momentum_gain
 options.reconstructor_options.default_device = device
 options.reconstructor_options.default_dtype = dtype
 options.reconstructor_options.random_seed = random_seed
-options.reconstructor_options.rescale_probe_intensity_in_first_epoch = True
+# Epoch 0 rescales the probe to the data's total counts, but sums over ALL pixels, ignoring
+# valid_pixel_mask: the module gaps (and, at Ndp1024, the 63% of the array past the detector
+# edge) read 0 while the model doesn't, so it scales the probe down (x0.81 on the Ndp512
+# prior, which is already right to ~1%). Skip it for a prior probe.
+options.reconstructor_options.rescale_probe_intensity_in_first_epoch = "probe" not in prior
 
 # --- object ---
 options.object_options.optimizable = True
