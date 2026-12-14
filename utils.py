@@ -1502,14 +1502,15 @@ def fourier_upsample_object(obj_lowres, n_full):
     """Zero-pad the object's own FFT out to n_full x n_full (RPI Eq. 1's `pad(F{O'})`
     step): band-limited upsampling that reproduces obj_lowres exactly at the
     corresponding full-res grid points. n_full - obj_lowres.shape[-1] must be even.
+    Leading axes, e.g. a batch of independent frames (B, n, n), are carried through.
     (Torch/autograd twin of fourier_resample's padding branch, kept separate because it
     runs in the optimization hot loop.)"""
     n_low = obj_lowres.shape[-1]
-    spec = torch.fft.fftshift(torch.fft.fft2(obj_lowres, norm="ortho"))
-    padded = torch.zeros((n_full, n_full), dtype=spec.dtype, device=spec.device)
+    spec = torch.fft.fftshift(torch.fft.fft2(obj_lowres, norm="ortho"), dim=(-2, -1))
+    padded = torch.zeros(spec.shape[:-2] + (n_full, n_full), dtype=spec.dtype, device=spec.device)
     lo = (n_full - n_low) // 2
-    padded[lo : lo + n_low, lo : lo + n_low] = spec
-    return torch.fft.ifft2(torch.fft.ifftshift(padded), norm="ortho") * (n_full / n_low)
+    padded[..., lo : lo + n_low, lo : lo + n_low] = spec
+    return torch.fft.ifft2(torch.fft.ifftshift(padded, dim=(-2, -1)), norm="ortho") * (n_full / n_low)
 
 
 def _interp_complex(arr, size, mode):
@@ -1538,11 +1539,12 @@ def interp_downsample_object(obj, n_low):
 def simulate_rpi_diffraction(obj_lowres, probe_modes, n_full, background,
                              upsample=fourier_upsample_object):
     """RPI forward model (Eq. 1): upsample -> multiply by probe -> propagate -> incoherent sum.
-    `upsample(obj_lowres, n_full)` maps the coarse object to the detector grid."""
-    exit_waves = upsample(obj_lowres, n_full) * probe_modes
+    `upsample(obj_lowres, n_full)` maps the coarse object to the detector grid. A batch of
+    objects (B, n, n) against shared probe modes (M, N, N) gives (B, N, N) patterns."""
+    exit_waves = upsample(obj_lowres, n_full).unsqueeze(-3) * probe_modes
     # Unnormalized FFT, matching the convention the probe was rescaled against.
     far_field = torch.fft.fftshift(torch.fft.fft2(exit_waves), dim=(-2, -1))
-    return (far_field.abs() ** 2).sum(0) + background
+    return (far_field.abs() ** 2).sum(-3) + background
 
 
 def rpi_diffraction_loss(predicted_intensity, measured_intensity, mask):
