@@ -37,7 +37,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 #%% ---------------------------------------------------------------- paths
 
-scan = "20261114_FoV3mm_500umstp_1000mmlens_structure_2ms"
+scan = "20261208_FoV3mm_500umstp_rpz_2ms"
 
 # On Linux the same share is /mnt/micdata3; here on Windows it is \\micdata\data3.
 data_root = Path(r"\\micdata\data3\fengling\date_Laserlab")
@@ -47,7 +47,7 @@ dp_file = data_root / "preproc" / scan / "data_roi0_Ndp1024_dp.h5"
 para_file = data_root / "preproc" / scan / "data_roi0_Ndp1024_para.h5"
 
 out_dir = data_root / "ptychi_recons"
-recon_dir_suffix = "_probeReal"            # appended to the folder name, e.g. "_v2" or "_pos"
+recon_dir_suffix = ""            # appended to the folder name, e.g. "_v2" or "_pos"
 
 #%% ---------------------------------------------------------------- read the parameters from the file
 
@@ -70,7 +70,7 @@ print(f"lambda {wavelength_m * 1e9:.1f} nm, distance {detector_distance_m * 1e3:
 
 #%% ---------------------------------------------------------------- geometry & knobs
 
-n_dp = 512                          # detector crop (the preprocessed frames are 256 x 256)
+n_dp = 1024                          # detector crop (the preprocessed frames are 256 x 256)
 # The sample sits at the front focal plane of a Fourier lens and the camera at the
 # back one, so the camera records the exact Fourier transform of the exit wave: far
 # field, with the lens focal length in place of the detector distance.
@@ -94,18 +94,18 @@ pixel_size_m = wavelength_m * det_dist_m / (n_dp * det_pixel_m)
 #   1.0 -> 41% / 92% /  4%
 background_offset = 0
 
-n_probe_modes = 1                # mixed-state modes
+n_probe_modes = 2                # mixed-state modes
 n_opr_modes = 1                  # variable probe (OPR); 1 disables it
 
 # Initial probe: make_probe + Gerchberg-Saxton against the data (initial-probe cell).
-probe_init_type = "gaussian"         # "disk" or "gaussian"
+probe_init_type = "disk"         # "disk" or "gaussian"
 # Beam size on the sample. 20261107_s1805_8mmzp_2ms_area2: the autocorrelation of the
 # mean pattern falls to 10% at r ~ 2.6 mm, a disk of ~3 mm -- fracPy's
 # entrancePupilDiameter for this scan. (20261110_5ti30au_zp_2ms: ~1.5 mm.)
-probe_diameter_m = 3e-3
-probe_curvature_m = 1000e-3      # wavefront radius of the initial probe; None = flat
-probe_speckle = 0.0             # a laser beam has no diffuser; > 0 mottles the disk
-probe_speckle_grain_m = None     # delivered grain [m], only used with probe_speckle > 0
+probe_diameter_m = 4e-3
+probe_curvature_m = None      # wavefront radius of the initial probe; None = flat
+probe_speckle = 1             # a laser beam has no diffuser; > 0 mottles the disk
+probe_speckle_grain_m = 100e-9     # delivered grain [m], only used with probe_speckle > 0
 probe_speckle_phase_only = False
 probe_speckle_seed = 0           # change for a different realization
 gs_iterations = 100              # GS iterations fitting the probe's far field to the data; 0 keeps the plain disk
@@ -114,7 +114,7 @@ object_padding_px = 100          # extra object buffer around the scan bounding 
 
 num_epochs = 1000
 save_freq_iterations = 500       # write a recon_Niter*.h5 snapshot every N epochs
-batch_size = 50                  # the number of scan positions (196 in total)
+batch_size = 25                  # the number of scan positions (196 in total)
 batching_mode = api.BatchingModes.COMPACT
 noise_model = api.NoiseModels.POISSON  # camera ADU, not photon counts
 momentum_gain = 0.25

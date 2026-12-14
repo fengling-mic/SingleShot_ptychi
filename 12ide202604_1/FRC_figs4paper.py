@@ -26,6 +26,9 @@ import json
 
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib import patheffects
+from matplotlib.lines import Line2D
+from matplotlib.patches import Circle
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 import h5py
 import torch
@@ -36,7 +39,11 @@ from skimage.measure import profile_line
 from skimage.registration import phase_cross_correlation
 
 from utils import (
+    _frc_crossing,
+    add_scalebar,
+    complex_to_rgb,
     crop_at_position,
+    object_pixel_from_position,
     fourier_ring_correlation,
     frc_crossing_px,
     frc_half_bit_threshold,
@@ -66,10 +73,19 @@ singleframe_recons = {   # legend label -> recon file, in order of decreasing ba
     "Band-limit relax": singleframe_recon_dir_blrelax,
     "No band limit": singleframe_recon_dir_nobl,
 }
-# Light trio (very light blue / aqua / blue, in dict order) + a contrasting orange; validated
-# all-pairs for normal and colorblind vision. Relax and no band limit get the most separated pair.
-singleframe_colors = ["#86b6ef", "#1baf7a", "#3987e5"]
-step_scan_color = "#eb6834"
+# One style per run, shared by every paper figure: display name, color, line style, marker.
+# Tol purple + Okabe-Ito blue/green + the step-scan orange used since the first figures: every
+# pair is >= 8.6 OKLab dE x100 under protan/deutan/tritan simulation, >= 18.7 for normal vision,
+# and >= 3.2:1 against white. Two pairs share nearly the same lightness (fixed / no band limit,
+# relaxation / step-scan), so line style, width and markers tell them apart in grayscale.
+STYLE = {
+    "Band-limited":     {"name": "Fixed band limit",      "color": "#AA3377", "ls": (0, (1, 1.3)), "marker": "^"},
+    "No band limit":    {"name": "No band limit",         "color": "#0072B2", "ls": "--",          "marker": "s"},
+    "Band-limit relax": {"name": "Band-limit relaxation", "color": "#009E73", "ls": "-",           "marker": "o"},
+    "Step-scan":        {"name": "Step-scan",             "color": "#eb6834", "ls": "-",           "marker": None},
+}
+singleframe_colors = [STYLE[label]["color"] for label in singleframe_recons]   # in dict order
+step_scan_color = STYLE["Step-scan"]["color"]
 
 frame_index = 62   # must match rpi_params.json's "frame_index" next to each single-frame recon
 illumination_threshold = 0.20   # FRC area = square bbox of single-frame probe intensity above this fraction of peak
@@ -239,7 +255,7 @@ def paper_frc_figure(keep, legend_kwargs, figsize=(3.5, 3.0)): #figsize=(3.4, 2.
     with plt.rc_context(paper_rc):
         fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
         plot_frc(
-            freq, [curves[i] for i in idx], threshold=half_bit, labels=[labels[i] for i in idx],
+            freq, [curves[i] for i in idx], threshold=half_bit, labels=[STYLE[labels[i]]["name"] for i in idx],
             ax=ax, colors=[colors[i] for i in idx], resolution_in_label=False,
             top_tick_spacing=0.11, legend_kwargs=legend_kwargs,
         )
@@ -310,7 +326,7 @@ for label, path in singleframe_recons.items():
     else:
         n_obj = np.full(len(loss), n_obj_final)
     ratio = None if n_obj_final >= params["n_dp"] else n_obj / 2 / kp
-    strategy[label] = {"loss": loss, "ratio": ratio}
+    strategy[label] = {"loss": loss, "ratio": ratio, "params": params}
     r_text = "no band limit" if ratio is None else f"R {ratio[0]:.2f} -> {ratio[-1]:.2f}"
     print(f"{label}: {len(loss)} iterations, kp = {kp} px, grid {n_obj[0]} -> {n_obj[-1]} px "
           f"({r_text}), loss {loss[0]:.4f} -> {loss[-1]:.4f}")
@@ -451,12 +467,10 @@ def paper_line_cut_figure(keep, legend_kwargs, figsize=(3.4, 2.7)):
     with plt.rc_context(paper_rc):
         fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
         for label in keep:
-            if label == 'Step-scan':
-                img, pixel_size_m, color = line_cuts[label]
-                ax.plot(*phase_line_cut(img, pixel_size_m), ".-",color=color, label=label)
-            else:
-                img, pixel_size_m, color = line_cuts[label]
-                ax.plot(*phase_line_cut(img, pixel_size_m), ".--",color=color, label=label)
+            img, pixel_size_m, color = line_cuts[label]
+            style = STYLE[label]
+            ax.plot(*phase_line_cut(img, pixel_size_m), color=color, ls=style["ls"],
+                    marker=style["marker"], ms=3, label=style["name"])
         ax.set_xlabel("x (nm)")
         ax.set_ylabel("Phase (rad)")
         ax.legend(**legend_kwargs)
@@ -469,7 +483,252 @@ paper_line_cut_figure(list(singleframe_recons), legend_inside)
 
 # %%
 # plot_run_strategy("No band limit")   # no band limit -> loss only
-plot_run_strategy("Band-limited")
+# plot_run_strategy("Band-limited")
+
+#%% paper Fig. 3: the three band-limit strategies in one figure, rendered at print size
+# Row 1: phase of each single-frame recon over the lit area (one shared color scale), with the
+# line of panel (f). Row 2: loss above the band-limit ratio, FRC, phase line cut. One shared
+# legend; each run keeps its STYLE in every panel. Saved as vector PDF + 600 dpi PNG on white,
+# so the figure is never rescaled or screenshotted by hand.
+fig3_order = ["Band-limited", "No band limit", "Band-limit relax"]   # panels (a)-(c) and legend order
+fig3_rc = {"font.size": 7, "axes.labelsize": 7, "axes.titlesize": 7, "legend.fontsize": 7,
+           "xtick.labelsize": 6.5, "ytick.labelsize": 6.5, "lines.linewidth": 1.2,
+           "axes.linewidth": 0.6, "xtick.major.width": 0.6, "ytick.major.width": 0.6,
+           "xtick.minor.width": 0.4, "ytick.minor.width": 0.4,
+           "xtick.major.size": 2.5, "ytick.major.size": 2.5, "xtick.minor.size": 1.5,
+           "ytick.minor.size": 1.5, "figure.facecolor": "white", "savefig.facecolor": "white"}
+fig3_dir = Path(r"C:\Users\fengling.zhang\Documents\paper\RPIpaper")
+threshold_style = {"color": "0.45", "ls": (0, (4, 2)), "lw": 0.8}
+
+
+def panel_title(ax, letter, text=""):
+    """Bold "(a)" plus optional text, left-aligned above the axes, the same in every panel."""
+    ax.set_title(rf"$\bf{{({letter})}}$ {text}".rstrip(), loc="left", pad=3)
+
+
+def paper_band_limit_figure(path_stem, width_in=5.25, height_in=4.55, height_ratios=(1.6, 2.95)):
+    """Fig. 3 at the optica-article text width; `path_stem` gets .pdf and .png in fig3_dir."""
+    sf_index = {label: k for k, label in enumerate(singleframe_recons)}   # sf_aligned is in dict order
+    phases = {label: np.angle(sf_aligned[sf_index[label]]) for label in fig3_order}
+    vmin, vmax = np.percentile(np.concatenate([p.ravel() for p in phases.values()]), [0.5, 99.5])
+    n_px = sf_aligned.shape[-1]
+    relax_params = strategy["Band-limit relax"]["params"]
+    outline = [patheffects.Stroke(linewidth=2.6, foreground="black"), patheffects.Normal()]
+
+    with plt.rc_context(fig3_rc):
+        fig = plt.figure(figsize=(width_in, height_in), layout="constrained")
+        top, bottom = fig.subfigures(2, 1, height_ratios=height_ratios)
+
+        # (a)-(c): phase images on one color scale, framed in their run's color
+        img_axes = top.subplots(1, 3)
+        for ax, label, letter in zip(img_axes, fig3_order, "abc"):
+            style = STYLE[label]
+            im = ax.imshow(phases[label], cmap="gray", vmin=vmin, vmax=vmax, interpolation="none")
+            ax.set_xticks([]), ax.set_yticks([])
+            for spine in ax.spines.values():
+                spine.set_edgecolor(style["color"])
+                spine.set_linewidth(1.5)
+            panel_title(ax, letter, style["name"])
+            add_scalebar(ax, n_px, sf_pixel_size[label], bar_um=1.0, label=True, lw=2, fontsize=6.5,
+                         outline="black")
+            # where panel (f)'s profile runs (distance 0 is the upper end)
+            ax.plot([cut_start_xy[0], cut_end_xy[0]], [cut_start_xy[1], cut_end_xy[1]],
+                    color="white", lw=1.2, path_effects=outline)
+        top.colorbar(im, ax=img_axes, label="Phase (rad)", aspect=20, pad=0.02)
+
+        gs = bottom.add_gridspec(2, 3, height_ratios=[2, 1], width_ratios=[1.15, 1, 1])
+
+        # (d): loss above the band-limit ratio, on one iteration axis; thin gray lines mark
+        # where the probe is released and where the relaxation ends
+        ax_loss = bottom.add_subplot(gs[0, 0])
+        ax_ratio = bottom.add_subplot(gs[1, 0], sharex=ax_loss)
+        for label in fig3_order:
+            style, run = STYLE[label], strategy[label]
+            iterations = np.arange(1, len(run["loss"]) + 1)
+            ax_loss.semilogy(iterations, run["loss"], color=style["color"], ls=style["ls"])
+            if run["ratio"] is not None:
+                ax_ratio.plot(iterations, run["ratio"], color=style["color"], ls=style["ls"],
+                              drawstyle="steps-post")
+        for ax in (ax_loss, ax_ratio):
+            for iteration in (relax_params["rpi_probe_start"], relax_params["rpi_relax_end"]):
+                ax.axvline(iteration, color="0.8", lw=0.5, zorder=0)
+        ax_loss.set_ylabel("Loss")
+        ax_loss.tick_params(labelbottom=False)
+        ax_ratio.set_ylabel(ratio_label)
+        ax_ratio.set_ylim(0.3, 1.0)
+        set_iteration_axis(ax_ratio, "sqrt")
+        ax_ratio.set_xticks([0, 500, 2000, 5000, 10000])   # 100 and 1000 collide with 500 at this width
+        panel_title(ax_loss, "d")
+
+        # (e): FRC against the step-scan reference; the open circle marks each half-bit crossing
+        ax_frc = bottom.add_subplot(gs[:, 1])
+        resolution_handles, resolution_labels = [], []
+        for label in fig3_order:
+            style, frc = STYLE[label], curves[labels.index(label)]
+            line, = ax_frc.plot(freq * 1e-6, frc, color=style["color"], ls=style["ls"])
+            crossing = _frc_crossing(freq, frc, half_bit)
+            if crossing is not None:
+                ax_frc.plot(crossing * 1e-6, np.interp(crossing, freq, half_bit), "o", mfc="white",
+                            mec=style["color"], ms=3.5, mew=1, zorder=4)
+                resolution_handles.append(line)
+                resolution_labels.append(f"{1e9 / crossing:.0f} nm")
+        ax_frc.plot(freq * 1e-6, half_bit, **threshold_style)
+        ax_frc.axhline(0, color="0.85", lw=0.5, zorder=0)
+        ax_frc.set(xlim=(0, 20), ylim=(-0.05, 1.05), xlabel="Spatial frequency (µm$^{-1}$)", ylabel="FRC")
+        ax_frc.legend(resolution_handles, resolution_labels, title="Resolution", loc="upper right",
+                      frameon=False, handlelength=1.8, fontsize=6.5, title_fontsize=6.5)
+        panel_title(ax_frc, "e")
+
+        # (f): phase along the line drawn in (a)-(c), step-scan as the solid reference
+        ax_cut = bottom.add_subplot(gs[:, 2])
+        for label in fig3_order + ["Step-scan"]:
+            img, pixel_size_m, _ = line_cuts[label]
+            style = STYLE[label]
+            if label == "Step-scan":
+                ax_cut.plot(*phase_line_cut(img, pixel_size_m), color=style["color"], lw=1.6, zorder=3)
+            else:
+                ax_cut.plot(*phase_line_cut(img, pixel_size_m), color=style["color"], ls=style["ls"],
+                            marker=style["marker"], ms=2.2, mew=0)
+        ax_cut.set(xlabel="Distance along line (nm)", ylabel="Phase (rad)")
+        panel_title(ax_cut, "f")
+
+        legend_handles = [Line2D([], [], color=STYLE[label]["color"], ls=STYLE[label]["ls"],
+                                 marker=STYLE[label]["marker"], ms=3, label=STYLE[label]["name"])
+                          for label in fig3_order]
+        legend_handles += [Line2D([], [], color=step_scan_color, lw=1.6, label=STYLE["Step-scan"]["name"]),
+                           Line2D([], [], label="Half-bit threshold", **threshold_style)]
+        bottom.legend(handles=legend_handles, loc="outside upper center", ncol=3, frameon=False,
+                      handlelength=2.4, columnspacing=1.4)
+
+        for suffix in (".pdf", ".png"):   # dpi also sets the PDF's raster resolution
+            fig.savefig(fig3_dir / f"{path_stem}{suffix}", dpi=600)
+        plt.show()
+    print(f"saved {fig3_dir / path_stem}.pdf and .png")
+
+
+paper_band_limit_figure("fig3_bandlimit")
+
+#%% paper Fig. 2: probe, step-scan reference and band-limit-relaxation single frame, plus their FRC
+# One row at print size, same STYLE as Fig. 3. (b) shows a wider step-scan field around the
+# scan center; the circle marks frame 62's illuminated area (probe intensity above
+# `illumination_threshold`, the same area every FRC uses). (b) and (c) share one phase scale.
+fig2_context_px = 1280   # (b)'s field (~11 um); dir3 is well reconstructed this far from the scan center
+
+
+def apply_phase_gauge(img, ramp_cycles_per_px, offset_rad, center_rc):
+    """Divide out, over all of `img`, a phase ramp/offset that `remove_phase_ramp` fitted on
+    a sub-window whose center is pixel `center_rc` of `img`."""
+    y = np.arange(img.shape[-2])[:, None] - center_rc[0]
+    x = np.arange(img.shape[-1])[None, :] - center_rc[1]
+    ramp = 2 * np.pi * (ramp_cycles_per_px[0] * y + ramp_cycles_per_px[1] * x)
+    return img * np.exp(-1j * (ramp + offset_rad))
+
+
+def phase_wheel_rgba(n=101, gamma=0.6):
+    """RGBA disk legend for `complex_to_rgb`: hue = phase (0 to the right, pi to the left),
+    brightness = amplitude (0 at the center, 1 at the rim); transparent outside the disk."""
+    y, x = np.mgrid[-1:1:n * 1j, -1:1:n * 1j]
+    r = np.hypot(x, y)
+    rgb = complex_to_rgb(np.minimum(r, 1) * np.exp(1j * np.arctan2(-y, x)), vmax=1.0, gamma=gamma)
+    return np.dstack([rgb, (r <= 1).astype(float)])
+
+
+def paper_probe_frc_figure(path_stem, width_in=5.25, height_in=1.75):
+    """Fig. 2 at the optica-article text width; `path_stem` gets .pdf and .png in fig3_dir."""
+    with h5py.File(step_recon_dir3, "r") as f:
+        probe = f["probe"][0, 0]   # dominant incoherent mode of the main (OPR 0) probe, P_0
+    step_obj, step_positions, step_px = load_step_recon(step_recon_dir3)
+    context, context_center = crop_at_position(step_obj, step_positions.mean(axis=0),
+                                               (fig2_context_px, fig2_context_px))
+    context, _, _ = remove_phase_ramp(context)   # the whole field is well reconstructed
+    frame_rc = object_pixel_from_position(step_positions[frame_index], step_obj.shape[-2:])
+    circle_rc = (frame_rc[0] - (context_center[0] - fig2_context_px // 2),
+                 frame_rc[1] - (context_center[1] - fig2_context_px // 2))
+
+    # single frame: only the lit area is constrained, so fit the gauge there, apply it everywhere
+    sf_window = sf_full["Band-limit relax"]
+    _, sf_ramp, sf_offset = remove_phase_ramp(sf_window[lit])
+    lit_center = (lit[0].start + (lit_px - 1) / 2, lit[1].start + (lit_px - 1) / 2)
+    sf_window = apply_phase_gauge(sf_window, sf_ramp, sf_offset, lit_center)
+
+    step_phase, sf_phase = np.angle(context), np.angle(sf_window)
+    vmin, vmax = np.percentile(np.concatenate([step_phase.ravel(), sf_phase[lit].ravel()]), [0.5, 99.5])
+    outline = [patheffects.Stroke(linewidth=2.2, foreground="black"), patheffects.Normal()]
+    # each ~1100-px image prints ~1.1 in wide: antialias the downsampling, or the speckle aliases
+    image_kwargs = {"interpolation": "antialiased"}
+
+    with plt.rc_context(fig3_rc):
+        fig = plt.figure(figsize=(width_in, height_in), layout="constrained")
+        ax_probe, ax_step, ax_sf, ax_frc = fig.subplots(1, 4, gridspec_kw={"width_ratios": [1, 1, 1, 1.3]})
+
+        # (a) P_0: hue = phase, brightness = amplitude, with the wheel as its key
+        ax_probe.imshow(complex_to_rgb(probe), **image_kwargs)
+        add_scalebar(ax_probe, probe.shape[-1], step_px, bar_um=2.0, label=True, lw=2, fontsize=6.5,
+                     outline="black")
+        wheel = ax_probe.inset_axes([0.1, 0.05, 0.22, 0.22])
+        wheel.imshow(phase_wheel_rgba(), interpolation="bilinear")
+        wheel.set_axis_off()
+        wheel.text(1.06, 0.5, "0", transform=wheel.transAxes, color="white", ha="left", va="center")
+        wheel.text(-0.06, 0.5, r"$\pi$", transform=wheel.transAxes, color="white", ha="right", va="center")
+        panel_title(ax_probe, "a", "Probe")
+
+        # (b) step-scan over the wider field, (c) the single frame, framed in their run's color
+        for ax, img, pixel_size_m, label, letter, title in (
+                (ax_step, step_phase, step_px, "Step-scan", "b", "Step-scan"),
+                (ax_sf, sf_phase, sf_pixel_size["Band-limit relax"], "Band-limit relax", "c", "Single frame")):
+            im = ax.imshow(img, cmap="gray", vmin=vmin, vmax=vmax, **image_kwargs)
+            for spine in ax.spines.values():
+                spine.set_edgecolor(STYLE[label]["color"])
+                spine.set_linewidth(1.5)
+            add_scalebar(ax, img.shape[-1], pixel_size_m, bar_um=2.0, label=True, lw=2, fontsize=6.5,
+                         outline="black")
+            panel_title(ax, letter, title)
+        # (c) outside the illuminated area is unconstrained: shade it (display only, data untouched)
+        rows, cols = np.indices(sf_phase.shape)
+        shade = np.zeros(sf_phase.shape + (4,))
+        shade[..., :3] = 1.0
+        shade[..., 3] = 0.5 * (np.hypot(rows - lit_center[0], cols - lit_center[1]) > lit_px / 2)
+        ax_sf.imshow(shade, **image_kwargs)
+        # the same illuminated area in both: at frame 62 in (b), at the window center in (c)
+        for ax, center_rc in ((ax_step, circle_rc), (ax_sf, lit_center)):
+            ax.add_patch(Circle(center_rc[::-1], lit_px / 2, fill=False, ec="white", lw=1.0,
+                                path_effects=outline))
+        for ax in (ax_probe, ax_step, ax_sf):
+            ax.set_xticks([]), ax.set_yticks([])
+        fig.colorbar(im, ax=[ax_step, ax_sf], label="Phase (rad)", aspect=15, pad=0.02)
+
+        # (d) FRC, the same curves as Fig. 3(e); the open circle marks each half-bit crossing
+        for label in ("Step-scan", "Band-limit relax"):
+            style, frc = STYLE[label], curves[labels.index(label)]
+            ax_frc.plot(freq * 1e-6, frc, color=style["color"], ls=style["ls"],
+                        lw=1.6 if label == "Step-scan" else None)
+            crossing = _frc_crossing(freq, frc, half_bit)
+            if crossing is not None:
+                crossing_xy = (crossing * 1e-6, np.interp(crossing, freq, half_bit))
+                ax_frc.plot(*crossing_xy, "o", mfc="white", mec=style["color"], ms=3.5, mew=1, zorder=4)
+                ax_frc.annotate(f"{1e9 / crossing:.0f} nm", crossing_xy, xytext=(3, 7),
+                                textcoords="offset points", fontsize=6.5)
+        ax_frc.plot(freq * 1e-6, half_bit, **threshold_style)
+        ax_frc.axhline(0, color="0.85", lw=0.5, zorder=0)
+        ax_frc.set(xlim=(0, 40), ylim=(-0.05, 1.05), xlabel="Spatial frequency (µm$^{-1}$)", ylabel="FRC",
+                   yticks=[0, 0.5, 1.0], yticklabels=["0.0", "0.5", "1.0"])
+        ax_frc.set_yticks([0.25, 0.75], minor=True)
+        panel_title(ax_frc, "d")
+
+        legend_handles = [Line2D([], [], color=step_scan_color, lw=1.6, label=STYLE["Step-scan"]["name"]),
+                          Line2D([], [], color=STYLE["Band-limit relax"]["color"],
+                                 label=STYLE["Band-limit relax"]["name"]),
+                          Line2D([], [], label="Half-bit threshold", **threshold_style)]
+        fig.legend(handles=legend_handles, loc="outside lower center", ncol=3, frameon=False,
+                   handlelength=2.4, columnspacing=1.4)
+
+        for suffix in (".pdf", ".png"):   # dpi also sets the PDF's raster resolution
+            fig.savefig(fig3_dir / f"{path_stem}{suffix}", dpi=600)
+        plt.show()
+    print(f"saved {fig3_dir / path_stem}.pdf and .png")
+
+
+paper_probe_frc_figure("fig2_probe_frc")
 # %%
 
 sf_aligned[0,:,:] = np.roll(sf_object,(1,2),axis=(0,1))
