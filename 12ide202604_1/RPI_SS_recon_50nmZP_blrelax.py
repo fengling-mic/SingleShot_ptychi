@@ -123,7 +123,7 @@ probe_diameter_m = 3.5e-6        # only used when no probe comes from init_recon
 # is the theoretical limit. Here kp ~ 87 px, so R = 0.5 gives an 88 px object at
 # ~102 nm pitch -- the same regime as the paper's own X-ray demo (70 px, 83 nm).
 # The 30 nm Siemens star features are below this limit and cannot be recovered.
-rpi_resolution_ratio = 0.5
+rpi_resolution_ratio = 0.4
 rpi_kp_quantile = 0.98           # fraction of probe far-field power used to define kp
 
 # --- optimizer --------------------------------------------------------------
@@ -151,7 +151,7 @@ rpi_background_counts = 0.0      # known detector background (Eq. 2's B_ij), if 
 # rpi_relaxation_freq to None to disable relaxation entirely (fixed band limit, as in
 # the base script).
 rpi_relaxation_freq = 10000
-rpi_relax_start = 0
+rpi_relax_start = 10000
 rpi_relax_end = 10000
 rpi_relax_max_ratio = 0.94   # ceiling achieved_R grows back to WITHIN the relax window
 

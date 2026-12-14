@@ -47,8 +47,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 #%% ---------------------------------------------------------------- paths
 
-scan = "S2335"
-scan_initialGuess = "S2335"  # scan used to generate the initial guess (positions + probe)
+scan = "S4703"
+scan_initialGuess = "S4703"  # scan used to generate the initial guess (positions + probe)
 # On the beamline (Linux) the shares are /mnt/micdata2 and /mnt/micdata3;
 # here on Windows the same shares are \\micdata\data2 and \\micdata\data3.
 data_root = Path("/mnt/micdata2/12IDC/2026_Data/2026_3/04_ptycho")
@@ -60,12 +60,12 @@ para_file = data_root / "preproc" / scan / "data_roi0_Ndp1024_para.hdf5"
 # Previous Pty-Chi recon used as the source of positions and of the probe guess
 # (same file the fracPy script read). Set to None to start from the para file
 # positions and a synthesized probe instead.
-init_recon_file = (
-    data_root / "ptychi_recons" / scan_initialGuess
-    / "Ndp512_LSQML_c100_m0.5_gaussian_p10_cp_mm_opr3_ic_pc100_f_ul2" / "recon_Niter500.h5"
-)
+# init_recon_file = (
+#     data_root / "ptychi_recons" / scan_initialGuess
+#     / "Ndp1024_LSQML_c20_m0.25_gaussian_p8_opr1_pc0" / "recon_Niter500.h5"
+# )
 
-# init_recon_file = None
+init_recon_file = None
 
 out_dir = Path("/mnt/micdata2/12IDC/2026_Data/2026_3/04_ptycho") / "ptychi_recons"
 # out_dir = Path(r"\\micdata\data3\fengling\2026_03_results") / "ptychi_recons"
@@ -83,7 +83,8 @@ with h5py.File(para_file, "r") as f:
 
 #%% ---------------------------------------------------------------- geometry & knobs
 
-n_dp = 1024                          # detector crop
+n_dp = 512                          # detector crop
+energy_kev = 13.5
 wavelength_m = 1.24e-9 / energy_kev # trasfer from keV to meters         
 det_pixel_m = 172e-6                # fracPy exampleData.dxd
 det_dist_m = detector_distance_m    # fracPy exampleData.zo
@@ -92,8 +93,8 @@ far_field = True                    # fracPy propagatorType 'Fraunhofer'
 # fracPy fixed dxo = dxp = 1.76e-8; that is exactly the far-field sampling below.
 pixel_size_m = wavelength_m * det_dist_m / (n_dp * det_pixel_m)
 
-n_probe_modes = 10                # fracPy reconstruction.npsm, mix-state modes
-n_opr_modes = 4                  # variable probe (OPR); 1 disables it. 4 = the init_recon_file's
+n_probe_modes = 8                # fracPy reconstruction.npsm, mix-state modes
+n_opr_modes = 1                  # variable probe (OPR); 1 disables it. 4 = the init_recon_file's
                                  # (main + 3 eigenmodes, a median 57% of its per-position power)
 probe_diameter_m = 3.95e-6       # only used when no probe comes from init_recon_file, works as entrance pupil
 probe_init_type = "disk"         # "disk" or "gaussian" (only used when no probe comes from init_recon_file)
@@ -132,8 +133,8 @@ probe_mode_rotation_deg = 0
 
 object_padding_px = 100          # extra object buffer around the scan bounding box
 
-num_epochs = 500
-save_freq_iterations = 100       # write a recon_Niter*.h5 snapshot every N epochs
+num_epochs = 5000
+save_freq_iterations = 1000       # write a recon_Niter*.h5 snapshot every N epochs
 batch_size = 20                 # the number of scan positions
 batching_mode = api.BatchingModes.COMPACT
 noise_model = api.NoiseModels.GAUSSIAN  # fracPy params.noiseModel
@@ -141,7 +142,7 @@ momentum_gain = 0.25              # fracPy params.momentumAcceleration
 
 object_start = 0                 # epoch at which the object starts updating
 probe_start = 100                  # epoch at which the probe starts updating
-opr_start = 800                   # None disables OPR weight optimization
+opr_start = 4000                   # None disables OPR weight optimization
 position_start = None              # None disables position correction (fracPy pcPIE)
 orthogonalization_stride = 5     # fracPy params.orthogonalizationFrequency
 position_update_limit_px = 20.0
@@ -210,7 +211,7 @@ if init_recon_file is not None:
         print(f"keys in {init_recon_file.name}: {list(f.keys())}")
         prior["object"] = np.asarray(f["object"][()]).view(np.complex64)
         prior["probe"] = np.asarray(f["probe"][()]).view(np.complex64)
-        prior["positions_px"] = np.asarray(f["positions_px"][()], dtype=np.float64)
+        # prior["positions_px"] = np.asarray(f["positions_px"][()], dtype=np.float64)
         prior["opr_weights"] = np.asarray(f["opr_mode_weights"][()], dtype=np.float32)
         prior["pixel_size_m"] = float(f["obj_pixel_size_m"][()])
 
