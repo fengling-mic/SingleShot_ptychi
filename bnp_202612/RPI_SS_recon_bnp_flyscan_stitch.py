@@ -29,10 +29,10 @@
 # on the step-scan object's own grid and position convention (pty-chi's place_patches_*), so
 # the two images can be compared pixel by pixel. The frame positions r_b come two ways:
 #   stepscanpos  the step-scan recon's (refined) positions;
-#   phasecorr    no position readout at all: the shift between every pair of overlapping
-#                frames (neighbours in the scan order) by correlating the frames themselves
-#                (masked normalized cross-correlation over the illuminated support), then
-#                one least-squares solve for all positions.
+#   phasecorr    sequential: in scan order, each frame is placed against the previous frame
+#                (the frame above at a line start) by correlating the two frames (masked
+#                normalized cross-correlation over the illuminated support), starting from
+#                and staying within register_window_px of its step-scan position.
 #
 # Frames vs positions: the raw Eiger files hold 81 frames per line (8100 in all), the
 # step-scan recon 8084 positions. The beamline's pear dropped the first one or two frames of
@@ -56,8 +56,6 @@ import tifffile
 import torch
 import matplotlib.pyplot as plt
 from scipy import ndimage
-from scipy.sparse import coo_matrix, diags
-from scipy.sparse.linalg import spsolve
 from skimage.registration import phase_cross_correlation
 from tqdm.auto import tqdm
 
@@ -196,20 +194,17 @@ stitch_phase_passes = 5         # leave-one-out phase-offset passes after the gr
 stitch_fit_ramp = False         # also fit a linear phase ramp per frame (else the offset only)
 match_offset_margin = 1         # control: score the frame/position mapping shifted by this much
 
-# --- phasecorr stitching (positions from the frames themselves) -------------
-# Single-frame RPI objects share artifacts fixed to the probe, which correlate best at ZERO
-# shift and pull every pairwise estimate toward it. So the raster step of each pair kind
-# (along a line / across lines) is first read off the correlation maps averaged over all its
-# pairs, outside register_exclude_px of zero, and each pair is then searched only within
-# register_window_px of that step. On synthetic frames (lines 50-52) a single pair was still
-# off by ~1.2 px (median), worse than the true positions' own deviation from a regular raster
-# (0.8 x 1.3 px rms): the strong raster prior below was the best weighting tested (0.01-10).
+# --- phasecorr stitching (sequential, frame to frame) ------------------------
+# Each frame is placed against the frame before it (the frame above at a line start) by
+# masked cross-correlation of the two single-frame objects, starting from its step-scan
+# position. Single-frame RPI objects share artifacts fixed to the probe, which pull every
+# frame-to-frame shift toward zero (on S0020 the free steps came out 3.5 px instead of 9.2
+# and 14.7, shrinking the FoV to a third); chained, that would add up along every line. So
+# each frame may move at most register_window_px from its OWN step-scan position, which
+# keeps the FoV that of the step-scan.
+register_window_px = 3.0        # furthest a frame may move from its step-scan position
 register_min_overlap = 0.25     # shifts whose support overlap is below this fraction of full are not tried
-register_exclude_px = 3.0       # radius around zero shift left out when finding the raster step
-register_window_px = 3.0        # each pair is searched within this radius of its raster step
-register_min_corr = 0.3         # pairs whose correlation peak is below this are not used
-register_resid_px = 1.0         # pairs further than this from the solved positions are downweighted
-register_prior_weight = 10.0    # weight of the raster-step prior, relative to a typical pair
+register_min_corr = 0.3         # frames whose correlation peak is below this keep their step-scan position
 
 random_seed = 123
 
@@ -970,26 +965,7 @@ print(f"frame vs step-scan correlation: median {np.median(frame_corr):.3f}, "
       f"5% {np.percentile(frame_corr, 5):.3f}")
 
 
-#%% ---------------------------------------------------------------- stitch (b): positions from phase correlation
-
-def neighbour_pairs():
-    """(a, b) rows of frame_indices whose frames overlap, from the scan order alone:
-    consecutive frames of a line (kind 0), and frames of adjacent lines recorded at the same
-    raw frame-in-line index (kind 1). No position value is used."""
-    row_of = {p: i for i, p in enumerate(frame_indices)}
-    pairs, kinds = [], []
-    for line, idx in enumerate(pos_lines):
-        rows = [row_of[p] for p in idx if p in row_of]
-        pairs += list(zip(rows[:-1], rows[1:]))
-        kinds += [0] * max(len(rows) - 1, 0)
-        if line + 1 < len(pos_lines):
-            below = {frame_map[p, 1]: row_of[p] for p in pos_lines[line + 1] if p in row_of}
-            for p in idx:
-                if p in row_of and frame_map[p, 1] in below:
-                    pairs.append((row_of[p], below[frame_map[p, 1]]))
-                    kinds.append(1)
-    return np.asarray(pairs, dtype=np.int64).reshape(-1, 2), np.asarray(kinds, dtype=np.int64)
-
+#%% ---------------------------------------------------------------- stitch (b): sequential frame-to-frame correlation
 
 _n2 = 2 * n_dp                          # zero-padded, so the correlations do not wrap
 _lag = torch.fft.fftfreq(_n2, 1 / _n2, device=torch_device)       # 0, 1, ..., -1 (integer lags)
@@ -1051,96 +1027,85 @@ def _subpixel_peak(maps, allowed):
     return shift.cpu().numpy(), c0.cpu().numpy()
 
 
-def register_pairs(frames, pairs, kinds, batch=512):
-    """Shift p_b - p_a for each (a, b) pair, its match quality (the correlation peak), and
-    the raster step of each pair kind. The step is the peak of the kind's AVERAGE correlation
-    map outside register_exclude_px of zero; each pair is then searched within
-    register_window_px of it (see the knob block for why)."""
-    shifts = np.zeros((len(pairs), 2))
-    quality = np.zeros(len(pairs))
-    steps = {}
-    with torch.no_grad():
-        for kind in np.unique(kinds):
-            sel = np.flatnonzero(kinds == kind)
-            mean_map = torch.zeros((_n2, _n2), device=torch_device)
-            for j0 in range(0, len(sel), batch):
-                mean_map += ncc_maps(frames, pairs[sel[j0 : j0 + batch]]).sum(dim=0) / len(sel)
-            far = _lag_y ** 2 + _lag_x ** 2 >= register_exclude_px ** 2
-            step, _ = _subpixel_peak(mean_map[None], far[None])
-            steps[int(kind)] = step[0]
-            window = ((_lag_y - float(step[0, 0])) ** 2 + (_lag_x - float(step[0, 1])) ** 2
-                      <= register_window_px ** 2)
-            for j0 in range(0, len(sel), batch):
-                maps = ncc_maps(frames, pairs[sel[j0 : j0 + batch]])
-                s, q = _subpixel_peak(maps, window.expand_as(maps))
-                shifts[sel[j0 : j0 + batch]], quality[sel[j0 : j0 + batch]] = s, q
-    return shifts, quality, steps
+def previous_frames():
+    """Row (in frame_indices) of the frame each frame is placed against: the previous frame
+    of its line, or for the first frame of a line the frame above it (previous line, same raw
+    frame-in-line index); -1 where neither was reconstructed (the frame starts a new chain).
+    Always an earlier row, so the frames can be placed in scan order."""
+    row_of = {p: i for i, p in enumerate(frame_indices)}
+    prev = np.full(len(frame_indices), -1, dtype=np.int64)
+    for line, idx in enumerate(pos_lines):
+        above = {} if line == 0 else \
+            {frame_map[p, 1]: row_of[p] for p in pos_lines[line - 1] if p in row_of}
+        for j, p in enumerate(idx):
+            if p not in row_of:
+                continue
+            if j > 0 and idx[j - 1] in row_of:
+                prev[row_of[p]] = row_of[idx[j - 1]]
+            elif frame_map[p, 1] in above:
+                prev[row_of[p]] = above[frame_map[p, 1]]
+    return prev
 
 
-def solve_positions(n_frames, pairs, kinds, shifts, quality, steps):
-    """Positions (n_frames, 2), mean zero, from the pairwise shifts p_b - p_a: weighted least
-    squares (normal equations, y and x together). Pairs below register_min_corr get no
-    weight, and three reweighting passes downweight pairs that disagree with the solution by
-    more than register_resid_px. The prior asks every pair for the raster step of its kind,
-    so a frame with no usable pair (featureless sample) stays on the raster instead of
-    drifting. Returns (positions, pair weights, pair residuals)."""
-    a, b = pairs[:, 0], pairs[:, 1]
-    good = quality >= register_min_corr
-    if not good.any():
-        raise RuntimeError(f"no pair reaches register_min_corr = {register_min_corr}")
-    prior = np.stack([steps[int(k)] for k in kinds])
-    w_prior = register_prior_weight * np.median(quality[good])
-    w_data = np.where(good, quality, 0.0)
-    n_pairs = len(pairs)
-    # Difference operator p_b - p_a; frame 0 is held at 0 (one translation is free).
-    diff_op = coo_matrix((np.r_[np.ones(n_pairs), -np.ones(n_pairs)],
-                          (np.r_[np.arange(n_pairs), np.arange(n_pairs)], np.r_[b, a])),
-                         shape=(n_pairs, n_frames)).tocsr()[:, 1:]
-    robust = np.ones(n_pairs)
-    for _ in range(3):
-        w_pair = w_data * robust
-        normal = (diff_op.T @ diags(w_pair + w_prior) @ diff_op
-                  + 1e-9 * diags(np.ones(n_frames - 1))).tocsc()
-        rhs = diff_op.T @ (w_pair[:, None] * shifts + w_prior * prior)
-        pos = np.vstack([np.zeros((1, 2)), spsolve(normal, rhs)])
-        resid = np.linalg.norm((pos[b] - pos[a]) - shifts, axis=1)
-        robust = 1.0 / np.maximum(1.0, resid / register_resid_px)
-    return pos - pos.mean(axis=0), w_data * robust, resid
+# Frames are placed one after the other in scan order. Each starts from its step-scan
+# position; its shift from the (already placed) previous frame is the correlation peak
+# within register_window_px of that position, so no frame ends up further than that from
+# it, and the FoV is the step-scan's. A frame whose peak is below register_min_corr keeps
+# its step-scan position.
+prev_row = previous_frames()
+pos_tl_phasecorr = pos_tl_stepscan.copy()
+shift_from_prev = np.full((n_sel, 2), np.nan)
+match_quality = np.full(n_sel, np.nan)
+fallback = np.zeros(n_sel, dtype=bool)
+at_edge = np.zeros(n_sel, dtype=bool)
+placed = np.flatnonzero(prev_row >= 0)                     # ascending = scan order
+with torch.no_grad():
+    for c0 in tqdm(range(0, len(placed), 512), desc="frame-to-frame correlation", leave=False):
+        rows = placed[c0 : c0 + 512]
+        maps = ncc_maps(frames_full, np.stack([prev_row[rows], rows], axis=-1))
+        for ncc, k in zip(maps, rows):         # the maps do not depend on where frames sit
+            base = pos_tl_phasecorr[prev_row[k]]
+            centre = pos_tl_stepscan[k] - base
+            window = (_lag_y - float(centre[0])) ** 2 + (_lag_x - float(centre[1])) ** 2 \
+                <= register_window_px ** 2
+            s, q = _subpixel_peak(ncc[None], window[None])
+            shift_from_prev[k], match_quality[k] = s[0], q[0]
+            if q[0] < register_min_corr:
+                fallback[k] = True
+                continue
+            offset = base + s[0] - pos_tl_stepscan[k]
+            dist = np.hypot(*offset)
+            at_edge[k] = dist >= register_window_px - 0.5
+            if dist > register_window_px:              # the subpixel step can poke out by < 1 px
+                offset *= register_window_px / dist
+            pos_tl_phasecorr[k] = pos_tl_stepscan[k] + offset
 
-
-pairs, pair_kind = neighbour_pairs()
-pair_shift, pair_quality, raster_steps = register_pairs(frames_full, pairs, pair_kind)
-pos_phasecorr, pair_weight, pair_resid = solve_positions(n_sel, pairs, pair_kind, pair_shift,
-                                                         pair_quality, raster_steps)
-n_good = int((pair_quality >= register_min_corr).sum())
-print(f"frame correlation: {len(pairs)} pairs ({(pair_kind == 0).sum()} along lines, "
-      f"{(pair_kind == 1).sum()} across), {n_good} with quality >= {register_min_corr}; raster "
-      f"step (y, x) along {np.round(raster_steps.get(0, [np.nan] * 2), 2)}, "
-      f"across {np.round(raster_steps.get(1, [np.nan] * 2), 2)} px")
-
-# One global translation onto the step-scan canvas, for the side-by-side comparison only:
-# it moves the whole image, it does not change it.
-translation = (pos_tl_stepscan - pos_phasecorr).mean(axis=0)
-pos_tl_phasecorr = pos_phasecorr + translation
-pos_diff = pos_tl_phasecorr - pos_tl_stepscan
-affine, *_ = np.linalg.lstsq(np.c_[pos_phasecorr, np.ones(n_sel)], pos_tl_stepscan, rcond=None)
-affine_resid = np.c_[pos_phasecorr, np.ones(n_sel)] @ affine - pos_tl_stepscan
-print(f"phasecorr vs step-scan positions: rms difference (y, x) "
-      f"{np.round(np.sqrt((pos_diff ** 2).mean(axis=0)), 3)} px after the translation, "
-      f"{np.round(np.sqrt((affine_resid ** 2).mean(axis=0)), 3)} px after an affine fit; "
-      f"affine linear part (step-scan from phasecorr) {np.round(affine[:2].T, 4).tolist()}")
+pos_offset = pos_tl_phasecorr - pos_tl_stepscan
+moved = (prev_row >= 0) & ~fallback
+affine, *_ = np.linalg.lstsq(np.c_[pos_tl_phasecorr, np.ones(n_sel)], pos_tl_stepscan, rcond=None)
+print(f"frame-to-frame correlation: {len(placed)} frames placed against the previous one "
+      f"({(prev_row < 0).sum()} chain starts at their step-scan position), {fallback.sum()} "
+      f"kept at the step-scan position (peak < {register_min_corr}), quality median "
+      f"{np.nanmedian(match_quality):.2f}")
+print(f"  offset from the step-scan positions: rms (y, x) "
+      f"{np.round(np.sqrt((pos_offset ** 2).mean(axis=0)), 3)} px; "
+      f"{at_edge[moved].mean() * 100 if moved.any() else 0:.0f}% of the moved frames sit at the "
+      f"{register_window_px:g} px window edge; affine linear part (step-scan from phasecorr) "
+      f"{np.round(affine[:2].T, 4).tolist()}")
 
 fig, axes = plt.subplots(1, 2, figsize=(13, 5))
-q = axes[0].quiver(pos_tl_stepscan[:, 1], pos_tl_stepscan[:, 0], pos_diff[:, 1], -pos_diff[:, 0],
-                   np.hypot(*pos_diff.T), angles="xy", scale_units="xy", scale=0.1, cmap="viridis", width=0.002)
+q = axes[0].quiver(pos_tl_stepscan[:, 1], pos_tl_stepscan[:, 0], pos_offset[:, 1], -pos_offset[:, 0],
+                   np.hypot(*pos_offset.T), angles="xy", scale_units="xy", scale=0.1, cmap="viridis",
+                   width=0.002, clim=(0, register_window_px))
 fig.colorbar(q, ax=axes[0], label="|phasecorr - step-scan| [px]")
 axes[0].set_aspect("equal")
 axes[0].invert_yaxis()
-axes[0].set_title("phasecorr - step-scan positions (arrows x10), after one translation", fontsize=9)
-axes[1].hist(pair_quality, bins=50, color="0.5")
+axes[0].set_title(f"phasecorr - step-scan positions (arrows x10, at most {register_window_px:g} px)",
+                  fontsize=9)
+axes[1].hist(match_quality[np.isfinite(match_quality)], bins=50, color="0.5")
 axes[1].axvline(register_min_corr, color="red", ls="--", lw=1)
-axes[1].set_xlabel("pair match quality")
-axes[1].set_ylabel("pairs")
+axes[1].set_xlabel("frame-to-frame correlation peak")
+axes[1].set_ylabel("frames")
 plt.tight_layout()
 fig.savefig(recon_dir / f"positions_phasecorr{run_tag}.png", dpi=120, bbox_inches="tight")
 plt.show()
@@ -1298,25 +1263,22 @@ for method, res in stitch.items():
             "registration_shift_px": res["registration_shift_px"],
         }
         if method == "phasecorr":
-            f.create_dataset("pairs", data=pairs)
-            f.create_dataset("pair_kind", data=pair_kind)
-            f.create_dataset("pair_shift_px", data=pair_shift)
-            f.create_dataset("pair_quality", data=pair_quality)
-            f.create_dataset("pair_weight", data=pair_weight)
-            f.create_dataset("pair_resid_px", data=pair_resid)
+            # Row (in frame_indices) each frame was placed against; -1 = started at its
+            # step-scan position.
+            f.create_dataset("prev_index", data=prev_row)
+            f.create_dataset("shift_from_prev_px", data=shift_from_prev)
+            f.create_dataset("quality", data=match_quality)
+            f.create_dataset("fallback", data=fallback)
+            f.create_dataset("at_window_edge", data=at_edge)
+            f.create_dataset("offset_from_stepscan_px", data=pos_offset)
             attrs.update({
-                # Positions from the frames alone, moved as a whole onto the step-scan canvas.
-                "translation_px": translation,
-                "rms_vs_stepscan_px": np.sqrt((pos_diff ** 2).mean(axis=0)),
+                "rms_offset_from_stepscan_px": np.sqrt((pos_offset ** 2).mean(axis=0)),
+                "window_edge_fraction": float(at_edge[moved].mean()) if moved.any() else 0.0,
+                "fallback_fraction": float(fallback.mean()),
                 "affine_vs_stepscan": affine,
-                "raster_step_along_px": raster_steps.get(0, np.full(2, np.nan)),
-                "raster_step_across_px": raster_steps.get(1, np.full(2, np.nan)),
-                "register_min_overlap": register_min_overlap,
-                "register_exclude_px": register_exclude_px,
                 "register_window_px": register_window_px,
+                "register_min_overlap": register_min_overlap,
                 "register_min_corr": register_min_corr,
-                "register_resid_px": register_resid_px,
-                "register_prior_weight": register_prior_weight,
             })
         f.attrs.update(attrs)
     for name, img in (("phase", np.angle(res["crop"])), ("mag", np.abs(res["crop"]))):
