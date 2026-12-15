@@ -94,7 +94,7 @@ init_recon_file = (
 )
 
 out_dir = data_root / "ptychi_recons"
-recon_dir_suffix = "_stitch"         # appended to the folder name, e.g. "_v2"
+recon_dir_suffix = "_stitch_nobl"         # appended to the folder name, e.g. "_v2"
 
 # Scan lines to reconstruct now (indices into the recon's 100 lines); None = all of them.
 # Frames already in rpi_frames.h5 are kept, so a test on a few lines carries over into the
@@ -120,7 +120,7 @@ bad_pixel_counts = 1e7
 
 pixel_size_m = wavelength_m * det_dist_m / (n_dp * det_pixel_m)
 
-n_probe_modes = 10       # None = every incoherent mode of the recon's probe
+n_probe_modes = 8       # None = every incoherent mode of the recon's probe
 n_opr_modes = 1          # OPR dropped: every frame gets OPR mode 0, the mean probe
 # Probe power:
 #   "recon"     as stored. Pty-Chi's far field is the same unnormalized fft2 as
@@ -138,8 +138,8 @@ rpi_kp_quantile = 0.98           # fraction of probe far-field power used to def
 
 # --- optimizer --------------------------------------------------------------
 rpi_optimizer_cls = torch.optim.Adam   # what reconstruct_batch reproduces, per frame
-num_epochs = 10000                # max optimizer iterations per frame
-rpi_lr = 0.005                    # Adam step on an object of magnitude ~1
+num_epochs = 3000                # max optimizer iterations per frame
+rpi_lr = 0.004                    # Adam step on an object of magnitude ~1
 rpi_lr_decay_factor = 0.5
 rpi_lr_decay_patience = 100       # if loss doesn't improve for this many epochs, decay lr*0.5
 # torch's ReduceLROnPlateau skips a decay smaller than its eps = 1e-8, so from 0.005 the lr
