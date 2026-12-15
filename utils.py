@@ -2682,7 +2682,8 @@ def save_reconstruction(task, recon_dir, n_iter=None, *, pixel_size_m=None,
 
 def save_rpi_reconstruction(obj_lowres, obj_fullres, probe, losses, recon_dir, n_iter=None, *,
                             pixel_size_m=None, object_pixel_size_m=None, position_px=None,
-                            illumination=None, extra_attrs=None, cfg=None):
+                            illumination=None, extra_attrs=None, cfg=None, h5_dir=None,
+                            preview_tag=""):
     """RPI's analogue of `save_reconstruction`: writes recon_Niter{n}.h5 plus previews for a
     single-frame RPI reconstruction, matching its naming/layout as closely as the algorithm
     allows.
@@ -2698,6 +2699,11 @@ def save_rpi_reconstruction(obj_lowres, obj_fullres, probe, losses, recon_dir, n
     (itself defaulting to the caller's globals). `position_px`, `illumination` and
     `extra_attrs` (a flat dict of extra HDF5 attrs) are optional -- pass them on the final
     save only; a mid-run checkpoint has no use for them.
+
+    `h5_dir` (default `recon_dir`) and `preview_tag` let several reconstructions share one
+    `recon_dir`, e.g. a per-exposure loop passing `h5_dir=recon_dir / "recons" / "frame007"`
+    and `preview_tag="frame007_"` gets recons/frame007/recon_Niter{n}.h5 and
+    object_mag/object_mag_frame007_Niter{n}.tiff (likewise object_ph, probe_mag, loss).
 
     Datasets:
         object_lowres        (h_lo, w_lo)  complex64  the band-limited optimization variable
@@ -2719,6 +2725,8 @@ def save_rpi_reconstruction(obj_lowres, obj_fullres, probe, losses, recon_dir, n
         object_pixel_size_m = _lookup(cfg, "object_pixel_size_m")
     recon_dir = Path(recon_dir)
     recon_dir.mkdir(parents=True, exist_ok=True)
+    h5_dir = recon_dir if h5_dir is None else Path(h5_dir)
+    h5_dir.mkdir(parents=True, exist_ok=True)
 
     def to_np(x):
         return x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
@@ -2730,7 +2738,7 @@ def save_rpi_reconstruction(obj_lowres, obj_fullres, probe, losses, recon_dir, n
     if n_iter is None:
         n_iter = len(loss)
 
-    with h5py.File(recon_dir / f"recon_Niter{n_iter}.h5", "w") as f:
+    with h5py.File(h5_dir / f"recon_Niter{n_iter}.h5", "w") as f:
         f.create_dataset("object_lowres", data=obj_lowres_np.astype(np.complex64))
         f.create_dataset("object", data=obj_fullres_np.astype(np.complex64))
         f.create_dataset("probe", data=probe_np.astype(np.complex64))
@@ -2755,14 +2763,15 @@ def save_rpi_reconstruction(obj_lowres, obj_fullres, probe, losses, recon_dir, n
         ("probe_mag", rgb_uint8(np.concatenate([np.abs(p[i]) for i in range(p.shape[0])], axis=1))),
     ):
         (recon_dir / sub).mkdir(exist_ok=True)
-        tifffile.imwrite(recon_dir / sub / f"{sub}_Niter{n_iter}.tiff", img)
+        tifffile.imwrite(recon_dir / sub / f"{sub}_{preview_tag}Niter{n_iter}.tiff", img)
 
     (recon_dir / "loss").mkdir(exist_ok=True)
     fig, ax = plt.subplots(figsize=(5, 3))
     ax.semilogy(np.arange(1, len(loss) + 1), loss)
     ax.set_xlabel("epoch"), ax.set_ylabel("loss")
-    fig.savefig(recon_dir / "loss" / f"loss_Niter{n_iter}.png", dpi=120, bbox_inches="tight")
+    fig.savefig(recon_dir / "loss" / f"loss_{preview_tag}Niter{n_iter}.png", dpi=120,
+                bbox_inches="tight")
     plt.close(fig)
 
-    print(f"saved {recon_dir / f'recon_Niter{n_iter}.h5'}")
+    print(f"saved {h5_dir / f'recon_Niter{n_iter}.h5'}")
     

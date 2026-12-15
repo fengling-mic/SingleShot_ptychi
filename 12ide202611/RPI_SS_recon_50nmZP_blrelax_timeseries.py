@@ -8,8 +8,10 @@
 # shot noise, by ~1 px of sample jitter between exposures (interferometer: ~10 nm rms), and
 # by the gauge freedoms of a single-shot solution (a global phase, plus a small phase ramp
 # once the probe is released or the beam pointing jitters); the align + average cells remove
-# those before averaging. The raw data are preprocessed here with a single-scan port of the
-# beamline's 2A_12ide_preprocess.py when preproc/<scan>/ does not exist yet.
+# those before averaging. The data are read from preproc/<scan>/, as written by the
+# beamline's 04_ptycho/python_scripts/2A_12ide_preprocess.py. Every exposure is saved like a
+# single-frame run (recons/frameNNN/recon_Niter*.h5 plus the object_mag, object_ph,
+# probe_mag and loss previews, tagged frameNNN).
 #
 # The reconstruction follows Levitan et al., "Single-frame far-field diffractive imaging
 # with randomized illumination," Opt. Express 28, 37103 (2020).
@@ -81,6 +83,7 @@ from utils import (
     rescale_probe_to_counts,
     rpi_diffraction_loss,
     save_initial_conditions,
+    save_rpi_reconstruction,
     simulate_rpi_diffraction,
 )
 
@@ -108,141 +111,7 @@ out_dir = Path("/mnt/micdata2/12IDC/2026_Data/2026_3/04_ptycho") / "ptychi_recon
 recon_dir_suffix = "_timeseries"         # appended to the folder name, e.g. "_v2" or "_pos"
 
 frame_indices = None       # exposures to reconstruct; None = all of them (range(4) to test)
-reuse_saved_frames = True  # load frames already in rpi_frames.h5 instead of redoing them
-
-# --- preprocessing (only when para_file does not exist yet) -----------------
-# A single-scan port of the beamline preprocessor
-# 04_ptycho/python_scripts/2A_12ide_preprocess.py (+ position_extraction_utils.read_raw_pos):
-# same crop, cleaning, detector mask and output layout, so the files written here are
-# interchangeable with 2A's. Running 2A itself on this scan (scanNo_start = scanNo_end = 25)
-# works just as well; this cell is then skipped.
-preprocess_if_missing = True
-raw_scan_dir = data_root / "ptycho" / scan
-raw_pos_dir = data_root / "positions" / scan
-det_pixel_mask_file = Path("/mnt/micdata2/12IDC/pixel_masks/pilatus2M_SAXS_valid_pixel_mask.h5")
-beam_center_yx = (524, 748)          # 2A's cen_y, cen_x for the 50 nm ZPs
-preproc_n_dp = 1024                  # 2A's det_Npixel -- the Ndp1024 in dp_file's name
-preproc_det_dist_m = 10.0            # 2A's dist (the master file says 10000.0 mm)
-pos_conv_fac_xy = (-1e-10, 1e-9)     # 2A's conv_fac['ok'] (ppX, ppY): interferometer counts -> m
-use_trigger_diff = False             # 2A's default
-
-
-#%% ---------------------------------------------------------------- preprocess raw data (2A port)
-
-
-# def _read_first(h5f, keys):
-#     """Scalar value of the first of `keys` present in `h5f`, or None (2A's _read_first)."""
-#     for key in keys:
-#         if key in h5f:
-#             value = h5f[key][()]
-#             return value.flat[0] if isinstance(value, np.ndarray) else value
-#     return None
-
-
-# def _read_raw_patterns(scan_dir, scan_num, n_pix, center_yx):
-#     """2A's read_ptycho_files for one scan: every non-master line file, cropped to n_pix
-#     around the beam center, with negative (module gap) and > 1e6 (bad) pixels zeroed.
-#     Energy (keV) and exposure (s) come from the line files' /entry/Metadata, falling back
-#     to the master file. Returns (dp, energy_kev, exposure_time_s)."""
-#     import hdf5plugin  # noqa: F401 -- registers the LZ4 filter the raw Pilatus files use
-
-#     cy, cx = center_yx
-#     h = n_pix // 2
-#     line_files = sorted(p for p in scan_dir.glob(f"*{scan_num:04d}_*.h5") if "master" not in p.name)
-#     if not line_files:
-#         raise FileNotFoundError(f"no raw line files in {scan_dir}")
-#     dp, energy, exposure = [], None, None
-#     for line_file in line_files:
-#         with h5py.File(line_file, "r") as f:
-#             data = f["entry/data/data"][..., cy - h : cy + h, cx - h : cx + h]
-#             line_energy = _read_first(f, ["/entry/Metadata/monoE"])
-#             line_exposure = _read_first(f, ["/entry/Metadata/ExposureTime"])
-#         if line_energy is not None:
-#             energy = line_energy
-#         if line_exposure is not None:
-#             exposure = line_exposure
-#         if data.ndim == 2:
-#             data = data[None]
-#         data[(data < 0) | (data > 1e6)] = 0
-#         dp.append(data)
-#         print(f"  {line_file.name}: {data.shape[0]} patterns")
-#     if energy is None or exposure is None:
-#         master = next(scan_dir.glob("*_master.h5"))
-#         with h5py.File(master, "r") as f:
-#             if energy is None:
-#                 energy = _read_first(f, ["/entry/instrument/monochromator/monoE"])
-#             if exposure is None:
-#                 exposure = _read_first(f, ["/entry/instrument/detector/ExposureTime"])
-#     return np.concatenate(dp), energy, exposure
-
-
-# def _read_raw_pos(pos_fname, use_trigger_diff=True):
-#     """position_extraction_utils.read_raw_pos: per-exposure [x, y] interferometer readings
-#     (raw counts), averaged within each value of the hardware trigger counter (column 2)."""
-#     from scipy.stats import binned_statistic
-
-#     with h5py.File(pos_fname, "r") as f:
-#         data = f["/entry/data/data"][()]
-#     pos_x, pos_y, trigger = data[:, 1], data[:, 7], data[:, 2]
-#     bins = np.arange(trigger.min(), trigger.max() + 2)
-#     idx_trigger = np.where(np.diff(trigger) != 0)[0] + 1
-#     if use_trigger_diff:
-#         x, y = pos_x[idx_trigger].mean(), pos_y[idx_trigger].mean()
-#     else:
-#         n_counts = np.histogram(trigger, bins=bins)[0]
-#         n_per_exposure = int(n_counts[1]) if len(n_counts) > 1 else 1
-#         x = binned_statistic(trigger, pos_x, statistic="mean", bins=bins)[0][1:]
-#         y = binned_statistic(trigger, pos_y, statistic="mean", bins=bins)[0][1:]
-#         if x.size > 1:
-#             x[-1] = pos_x[idx_trigger[-1] : idx_trigger[-1] + n_per_exposure].mean()
-#             y[-1] = pos_y[idx_trigger[-1] : idx_trigger[-1] + n_per_exposure].mean()
-#     return np.vstack((x, y)).T
-
-
-# if not para_file.exists():
-#     if not preprocess_if_missing:
-#         raise FileNotFoundError(f"{para_file} not found -- run 2A_12ide_preprocess.py on "
-#                                 f"{scan}, or set preprocess_if_missing = True")
-#     scan_num = int(scan[1:])
-#     print(f"preprocessing raw scan {scan} from {raw_scan_dir}")
-#     dp_raw, energy_raw, exposure_raw = _read_raw_patterns(
-#         raw_scan_dir, scan_num, preproc_n_dp, beam_center_yx
-#     )
-#     pos_files = sorted(p for p in raw_pos_dir.glob(f"*{scan_num:04d}_*.h5") if "master" not in p.name)
-#     if not pos_files:
-#         raise FileNotFoundError(f"no interferometer files in {raw_pos_dir}")
-#     pos_raw = np.concatenate([_read_raw_pos(p, use_trigger_diff) for p in pos_files])
-#     pos_raw = pos_raw * np.asarray(pos_conv_fac_xy)
-#     if abs(len(pos_raw) - len(dp_raw)) > 1:
-#         # 2A falls back to the master file's nominal positions here, but for a timeseries
-#         # those are the unused raster of the scan template, not the exposures.
-#         raise ValueError(f"{len(pos_raw)} positions vs {len(dp_raw)} diffraction patterns")
-#     if len(pos_raw) != len(dp_raw):
-#         # 2A's off-by-one branch (drop_first_off_by_one = False): truncate to the shorter.
-#         n_keep = min(len(pos_raw), len(dp_raw))
-#         print(f"  WARNING: {len(pos_raw)} positions vs {len(dp_raw)} patterns, truncating to {n_keep}")
-#         pos_raw, dp_raw = pos_raw[:n_keep], dp_raw[:n_keep]
-
-#     dp_file.parent.mkdir(parents=True, exist_ok=True)
-#     cy, cx = beam_center_yx
-#     h = preproc_n_dp // 2
-#     with h5py.File(dp_file, "w") as f:
-#         f.create_dataset("dp", dtype="float32", data=dp_raw, compression="gzip")
-#         if det_pixel_mask_file.exists():
-#             with h5py.File(det_pixel_mask_file, "r") as fmask:
-#                 valid = fmask["valid_pixel_mask"][cy - h : cy + h, cx - h : cx + h]
-#             f.create_dataset("det_pixel_mask", dtype=bool, data=valid, compression="gzip")
-#     with h5py.File(para_file, "w") as f:
-#         f.create_dataset("energy", shape=(1,), dtype="float32", data=energy_raw)
-#         f.create_dataset("detector_distance", shape=(1,), dtype="float32", data=preproc_det_dist_m)
-#         f.create_dataset("exposure_time_s", shape=(1,), dtype="float32", data=exposure_raw)
-#         for name, column in (("ppX", 0), ("ppY", 1)):
-#             dset = f.create_dataset(name, dtype="float64", data=pos_raw[:, column])
-#             dset.attrs["pos_status"] = "ok"
-#             dset.attrs["pos_conv_fac"] = pos_conv_fac_xy[column]
-#             dset.attrs["use_trigger_diff"] = use_trigger_diff
-#     print(f"  wrote {dp_file} {dp_raw.shape} and {para_file.name} ({len(pos_raw)} positions)")
-#     del dp_raw
+reuse_saved_frames = True  # load exposures already saved under recons/ instead of redoing them
 
 
 #%% ---------------------------------------------------------------- read the parameters from the file
@@ -777,11 +646,13 @@ def reconstruct_frame(measured, desc=""):
 
 #%% ---------------------------------------------------------------- run every frame
 
-# One group per frame in rpi_frames.h5, written as soon as the frame finishes, so a crash
-# costs at most the frame in progress. With reuse_saved_frames, frames already in the file
-# are loaded instead of redone (the folder name encodes the knobs, so a changed setup lands
-# in a new folder rather than reusing stale frames).
-frames_file = recon_dir / "rpi_frames.h5"
+# Each exposure is saved as soon as it finishes, in the single-frame layout:
+# recons/frameNNN/recon_Niter{n}.h5 (object_lowres, object, probe, loss, attrs) plus the
+# object_mag/, object_ph/, probe_mag/ and loss/ previews tagged frameNNN_ -- so a crash costs
+# at most the exposure in progress. With reuse_saved_frames, exposures already saved are
+# loaded instead of redone (the folder name encodes the knobs, so a changed setup lands in a
+# new folder rather than reusing stale results).
+recons_dir = recon_dir / "recons"
 outer_shape = (outer[0].stop - outer[0].start, outer[1].stop - outer[1].start)
 crops = np.zeros((n_frames, *outer_shape), dtype=np.complex64)
 final_loss = np.zeros(n_frames)
@@ -790,35 +661,51 @@ n_iters = np.zeros(n_frames, dtype=int)
 n_obj_final = np.zeros(n_frames, dtype=int)
 probe_change_pct = np.zeros(n_frames)
 
+
+def _load_saved_frame(key):
+    """(object_lowres, attrs, n_iter) from the newest complete save of exposure `key`, or None.
+    Complete means the h5 opens with its datasets and attrs AND its loss plot exists:
+    save_rpi_reconstruction writes that plot last, so an exposure interrupted mid-save is
+    redone rather than loaded with missing previews."""
+    saved = sorted((recons_dir / key).glob("recon_Niter*.h5"), key=lambda p: p.stat().st_mtime)
+    for path in reversed(saved):
+        try:
+            with h5py.File(path, "r") as f:
+                obj_lowres_np = f["object_lowres"][()]
+                n_iter = len(f["loss"])
+                attrs = dict(f.attrs)
+        except (OSError, KeyError):                    # truncated by an interrupt
+            continue
+        if "final_loss" in attrs and (recon_dir / "loss" / f"loss_{key}_Niter{n_iter}.png").exists():
+            return obj_lowres_np, attrs, n_iter
+    return None
+
+
 t_start = time.time()
 for i, idx in enumerate(frame_indices):
     key = f"frame{idx:03d}"
     t0 = time.time()
-    # The file is open only to read or write a frame, never during a reconstruction, so an
-    # interrupt mid-frame cannot leave it half-written.
-    with h5py.File(frames_file, "a") as f:
-        loaded = reuse_saved_frames and key in f
-        if loaded:
-            g = f[key]
-            obj_lowres_np = g["object_lowres"][()]
-            n_iters[i] = len(g["loss"])
-            final_loss[i], noise_floor[i] = g.attrs["final_loss"], g.attrs["noise_floor"]
-            n_obj_final[i], probe_change_pct[i] = g.attrs["n_obj_lowres"], g.attrs["probe_change_pct"]
-    if not loaded:
+    saved = _load_saved_frame(key) if reuse_saved_frames else None
+    loaded = saved is not None
+    if loaded:
+        obj_lowres_np, attrs, n_iters[i] = saved
+        final_loss[i], noise_floor[i] = attrs["final_loss"], attrs["noise_floor"]
+        n_obj_final[i], probe_change_pct[i] = attrs["n_obj_lowres"], attrs["probe_change_pct"]
+        with torch.no_grad():
+            obj_fullres = fourier_upsample_object(torch.as_tensor(obj_lowres_np, device=torch_device), n_dp)
+    else:
         measured = torch.as_tensor(patterns[i], dtype=torch.float32, device=torch_device)
         res = reconstruct_frame(measured, desc=f"frame {idx} ({i + 1}/{n_frames})")
-        obj_lowres_np = res["obj_lowres"].cpu().numpy().astype(np.complex64)
         n_iters[i] = len(res["losses"])
         final_loss[i], noise_floor[i] = res["final_loss"], res["noise_floor"]
         n_obj_final[i], probe_change_pct[i] = res["n_obj_lowres"], res["probe_change_pct"]
-        with h5py.File(frames_file, "a") as f:
-            if key in f:
-                del f[key]
-            g = f.create_group(key)
-            g.create_dataset("object_lowres", data=obj_lowres_np)
-            g.create_dataset("loss", data=np.asarray(res["losses"], dtype=np.float64))
-            g.create_dataset("relax_schedule", data=np.asarray(res["relax_history"], dtype=np.int64))
-            g.attrs.update({
+        with torch.no_grad():
+            obj_fullres = fourier_upsample_object(res["obj_lowres"], n_dp)
+        save_rpi_reconstruction(
+            res["obj_lowres"], obj_fullres, res["probe"][None], res["losses"], recon_dir,
+            pixel_size_m=pixel_size_m, object_pixel_size_m=pixel_size_m * n_dp / res["n_obj_lowres"],
+            position_px=positions_px[i][None], h5_dir=recons_dir / key, preview_tag=f"{key}_",
+            extra_attrs={
                 "frame_index": int(idx),
                 "final_loss": res["final_loss"],
                 "noise_floor": res["noise_floor"],
@@ -826,17 +713,25 @@ for i, idx in enumerate(frame_indices):
                 "n_obj_lowres": res["n_obj_lowres"],
                 "achieved_R": res["achieved_R"],
                 "probe_change_pct": res["probe_change_pct"],
-            })
+                "wavelength_m": float(wavelength_m),
+                "detector_distance_m": float(det_dist_m),
+                "probe_fourier_radius_px": kp,
+                "relax_schedule_epochs": np.asarray(
+                    [e for e, _ in res["relax_history"]], dtype=np.int64
+                ),
+                "relax_schedule_n_obj_lowres": np.asarray(
+                    [n for _, n in res["relax_history"]], dtype=np.int64
+                ),
+            },
+        )
 
-    with torch.no_grad():
-        obj_fullres = fourier_upsample_object(torch.as_tensor(obj_lowres_np, device=torch_device), n_dp)
     crops[i] = obj_fullres.cpu().numpy()[outer]
     print(f"  frame {idx:3d} ({i + 1}/{n_frames}): {n_iters[i]} iters, loss {final_loss[i]:.5f} "
           f"= {final_loss[i] / noise_floor[i]:.2f} x floor, {counts[i]:.3e} counts, "
           f"Nobj {n_obj_final[i]}, probe change {probe_change_pct[i]:.1f}%, "
           + ("loaded" if loaded else f"{time.time() - t0:.0f} s"))
 
-print(f"{n_frames} frames in {(time.time() - t_start) / 60:.1f} min -> {frames_file}")
+print(f"{n_frames} frames in {(time.time() - t_start) / 60:.1f} min -> {recons_dir}")
 n_overfit = int((final_loss < 0.7 * noise_floor).sum())
 if n_overfit:
     print(f"  NOTE: {n_overfit} frames end well below their Poisson floor (< 0.7 x) -- the fit "
