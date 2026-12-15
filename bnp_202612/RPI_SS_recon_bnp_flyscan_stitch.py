@@ -17,14 +17,22 @@
 # GPU: the object parameter is (B, n, n) and the loss is summed over frames, so every frame
 # only sees its own gradient. Adam and ReduceLROnPlateau are re-implemented per frame
 # (reconstruct_batch), so each frame follows the same trajectory as a sequential
-# torch.optim.Adam + ReduceLROnPlateau run of the timeseries script.
+# torch.optim.Adam + ReduceLROnPlateau run of the timeseries script, band-limit relaxation
+# included (all frames of a batch share the schedule). Each frame is then saved in the
+# single-frame layout: recons/frameNNNN/recon_Niter{n}.h5 plus the object_mag, object_ph,
+# probe_mag and loss previews tagged frameNNNN.
 #
 # Stitching: a single-frame solution is defined only up to a global phase, so the phase
 # offset of every frame is fitted against all the others (a greedy pass in scan order, then
 # leave-one-out passes), and the frames are combined with the probe intensity as weight,
 #     O(r) = sum_b w(r - r_b) o_b(r - r_b) exp(-i phi_b) / sum_b w(r - r_b),
 # on the step-scan object's own grid and position convention (pty-chi's place_patches_*), so
-# the two images can be compared pixel by pixel.
+# the two images can be compared pixel by pixel. The frame positions r_b come two ways:
+#   stepscanpos  the step-scan recon's (refined) positions;
+#   phasecorr    no position readout at all: the shift between every pair of overlapping
+#                frames (neighbours in the scan order) by correlating the frames themselves
+#                (masked normalized cross-correlation over the illuminated support), then
+#                one least-squares solve for all positions.
 #
 # Frames vs positions: the raw Eiger files hold 81 frames per line (8100 in all), the
 # step-scan recon 8084 positions. The beamline's pear dropped the first one or two frames of
@@ -34,6 +42,8 @@
 import os
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"  # This makes GPU N appear as GPU 0
 
+import contextlib
+import io
 import logging
 import math
 import time
@@ -46,6 +56,8 @@ import tifffile
 import torch
 import matplotlib.pyplot as plt
 from scipy import ndimage
+from scipy.sparse import coo_matrix, diags
+from scipy.sparse.linalg import spsolve
 from skimage.registration import phase_cross_correlation
 from tqdm.auto import tqdm
 
@@ -70,6 +82,7 @@ from utils import (
     remove_phase_ramp,
     rescale_probe_to_counts,
     save_initial_conditions,
+    save_rpi_reconstruction,
     scan_bbox_slice,
     simulate_rpi_diffraction,
 )
@@ -94,14 +107,14 @@ init_recon_file = (
 )
 
 out_dir = data_root / "ptychi_recons"
-recon_dir_suffix = "_stitch_nobl"         # appended to the folder name, e.g. "_v2"
+recon_dir_suffix = "_stitch"         # appended to the folder name, e.g. "_v2"
 
 # Scan lines to reconstruct now (indices into the recon's 100 lines); None = all of them.
-# Frames already in rpi_frames.h5 are kept, so a test on a few lines carries over into the
-# full run. range(50, 53) includes a short (79-point) line.
+# Frames already saved under recons/ are kept, so a test on a few lines carries over into
+# the full run. range(50, 53) includes a short (79-point) line.
 frame_subset_lines = None
 frames_per_batch = 2048     # frames fitted at once on the GPU (~1.3 GB per 1000 frames)
-reuse_saved_frames = True   # skip frames already in rpi_frames.h5
+reuse_saved_frames = True   # load frames already saved under recons/ instead of refitting them
 
 
 #%% ---------------------------------------------------------------- geometry & knobs
@@ -120,7 +133,7 @@ bad_pixel_counts = 1e7
 
 pixel_size_m = wavelength_m * det_dist_m / (n_dp * det_pixel_m)
 
-n_probe_modes = 8       # None = every incoherent mode of the recon's probe
+n_probe_modes = 10       # None = every incoherent mode of the recon's probe
 n_opr_modes = 1          # OPR dropped: every frame gets OPR mode 0, the mean probe
 # Probe power:
 #   "recon"     as stored. Pty-Chi's far field is the same unnormalized fft2 as
@@ -132,13 +145,15 @@ probe_intensity = "recon"
 
 # --- band limit -------------------------------------------------------------
 # R = ko/kp against the probe's own Fourier support (see the timeseries script). Here
-# kp ~ 25 px, so R = 0.5 gives a 24 px object at ~145 nm pitch.
+# kp ~ 25 px, so R = 0.5 gives a 24 px object at ~145 nm pitch: the tight start of the
+# relaxation schedule below. (A large R, e.g. 100, means no band limit -- n_dp x n_dp --
+# and with relaxation on, the schedule would then SHRINK it to the cap.)
 rpi_resolution_ratio = 0.5
 rpi_kp_quantile = 0.98           # fraction of probe far-field power used to define kp
 
 # --- optimizer --------------------------------------------------------------
 rpi_optimizer_cls = torch.optim.Adam   # what reconstruct_batch reproduces, per frame
-num_epochs = 3000                # max optimizer iterations per frame
+num_epochs = 10000                # max optimizer iterations per frame
 rpi_lr = 0.004                    # Adam step on an object of magnitude ~1
 rpi_lr_decay_factor = 0.5
 rpi_lr_decay_patience = 100       # if loss doesn't improve for this many epochs, decay lr*0.5
@@ -154,8 +169,25 @@ rpi_background_counts = 0.0       # known detector background (Eq. 2's B_ij), if
 # 0 where the data has counts gives a -inf gradient and a NaN object one step later.
 rpi_intensity_floor = 1e-6        # counts
 rpi_probe_start = None            # probe held fixed (released, it fits noise -- timeseries notes)
-rpi_relaxation_freq = None        # fixed band limit
 compact_fraction = 0.5            # drop finished frames from the GPU batch once this few are left
+
+# --- band limit relaxation (the blrelax/timeseries schedule) ------------------
+# Before rpi_relax_start the object sits at the cap (n_obj_lowres_cap, rpi_relax_max_ratio).
+# At rpi_relax_start the tight rpi_resolution_ratio crop is applied, then every
+# rpi_relaxation_freq epochs the object's own grid grows (its current spectrum re-embedded in
+# a larger zero-padded grid, lossless at the instant of the grow), reaching the cap at
+# rpi_relax_end. Every frame of a batch follows the same schedule, and no frame stops before
+# it is complete. rpi_relax_end sits one step before num_epochs so the cap gets its own
+# rpi_relaxation_freq epochs; with rpi_relax_end = num_epochs it is reached on the last epoch
+# only. rpi_relaxation_freq = None gives a fixed band limit.
+rpi_relaxation_freq = 20
+rpi_relax_start = 0
+rpi_relax_end = 2000
+rpi_relax_max_ratio = 0.98       # ceiling achieved_R grows to (RPI's limit is ~0.94)
+# At each grow the Adam moments restart (a new optimization variable, as in the template).
+# True also restarts the lr and the plateau counters; False keeps the decayed lr, as the
+# template does.
+rpi_relax_reset_lr = True
 
 # --- stitching --------------------------------------------------------------
 stitch_illum_threshold = 0.10   # frame weight = probe intensity, zeroed below this fraction of peak
@@ -163,6 +195,21 @@ stitch_min_weight = 0.10        # canvas pixels with less total weight (1 = one 
 stitch_phase_passes = 5         # leave-one-out phase-offset passes after the greedy one
 stitch_fit_ramp = False         # also fit a linear phase ramp per frame (else the offset only)
 match_offset_margin = 1         # control: score the frame/position mapping shifted by this much
+
+# --- phasecorr stitching (positions from the frames themselves) -------------
+# Single-frame RPI objects share artifacts fixed to the probe, which correlate best at ZERO
+# shift and pull every pairwise estimate toward it. So the raster step of each pair kind
+# (along a line / across lines) is first read off the correlation maps averaged over all its
+# pairs, outside register_exclude_px of zero, and each pair is then searched only within
+# register_window_px of that step. On synthetic frames (lines 50-52) a single pair was still
+# off by ~1.2 px (median), worse than the true positions' own deviation from a regular raster
+# (0.8 x 1.3 px rms): the strong raster prior below was the best weighting tested (0.01-10).
+register_min_overlap = 0.25     # shifts whose support overlap is below this fraction of full are not tried
+register_exclude_px = 3.0       # radius around zero shift left out when finding the raster step
+register_window_px = 3.0        # each pair is searched within this radius of its raster step
+register_min_corr = 0.3         # pairs whose correlation peak is below this are not used
+register_resid_px = 1.0         # pairs further than this from the solved positions are downweighted
+register_prior_weight = 10.0    # weight of the raster-step prior, relative to a typical pair
 
 random_seed = 123
 
@@ -369,7 +416,7 @@ if frame_subset_lines is None:
 else:
     frame_indices = np.sort(np.concatenate([pos_lines[i] for i in frame_subset_lines]))
 # The folder is named for the whole scan, so a run on a subset of lines fills the same
-# rpi_frames.h5 as the full run; only the stitched outputs are tagged with the subset.
+# recons/ as the full run; only the stitched outputs are tagged with the subset.
 frame_index = f"0-{n_pos - 1}"
 run_tag = "" if frame_subset_lines is None else \
     f"_lines{min(frame_subset_lines)}-{max(frame_subset_lines)}"
@@ -393,6 +440,17 @@ achieved_R = (n_obj_lowres / 2) / kp
 object_pixel_size_m = pixel_size_m * n_dp / n_obj_lowres
 print(f"RPI: kp = {kp} px (detector half-width {n_dp // 2}) -> object {n_obj_lowres}x{n_obj_lowres}, "
       f"R = {achieved_R:.2f}, pixel size {object_pixel_size_m * 1e9:.1f} nm, device {torch_device}")
+# Ceiling the relaxation schedule grows to (see rpi_relax_max_ratio).
+n_obj_lowres_cap = int(np.clip(2 * int(round(rpi_relax_max_ratio * kp)), 2, n_dp))
+relax_enabled = bool(rpi_relaxation_freq) and rpi_relax_end > rpi_relax_start
+if relax_enabled:
+    n_relax_events = max((rpi_relax_end - rpi_relax_start) // rpi_relaxation_freq, 1)
+    print(f"  bandlimit relaxation: capped at {n_obj_lowres_cap} (R = {rpi_relax_max_ratio:g}) "
+          f"before epoch {rpi_relax_start}, cropped to {n_obj_lowres} there, growing every "
+          f"{rpi_relaxation_freq} epochs back to {n_obj_lowres_cap} by epoch {rpi_relax_end}")
+    if rpi_relax_end > num_epochs:
+        print(f"  WARNING: rpi_relax_end={rpi_relax_end} > num_epochs={num_epochs}; "
+              f"the object won't reach the rpi_relax_max_ratio cap before training ends")
 
 # Probe power (see probe_intensity). frame_scale multiplies each frame's predicted intensity.
 mean_pattern = torch.as_tensor(patterns_all.mean(axis=0), device=torch_device)
@@ -441,12 +499,57 @@ def rpi_loss_per_frame(pred, measured, mask):
     return (resid * mask).sum(dim=(-2, -1)) / (measured * mask).sum(dim=(-2, -1))
 
 
-def _initial_object(n_frames):
+def _round_even(x):
+    return int(2 * round(x / 2))
+
+
+def _schedule_size(epoch):
+    """Target n_obj_lowres just before running epoch `epoch` (0-indexed): the timeseries
+    script's schedule, unchanged. It caps at n_obj_lowres_cap, not n_dp, and the
+    epoch >= rpi_relax_end - 1 branch makes sure the cap is reached by the end of the window."""
+    if not relax_enabled:
+        return n_obj_lowres
+    if epoch < rpi_relax_start:
+        return n_obj_lowres_cap
+    if epoch >= rpi_relax_end - 1:
+        return n_obj_lowres_cap
+    steps = (epoch - rpi_relax_start) // rpi_relaxation_freq
+    frac = min(steps / n_relax_events, 1.0)
+    return _round_even(n_obj_lowres + (n_obj_lowres_cap - n_obj_lowres) * frac)
+
+
+# (epoch, n_obj_lowres) at every size change. No frame stops before the last one.
+relax_schedule = [(0, _schedule_size(0))]
+for _epoch in range(1, num_epochs):
+    if _schedule_size(_epoch) != relax_schedule[-1][1]:
+        relax_schedule.append((_epoch, _schedule_size(_epoch)))
+relax_done_epoch = relax_schedule[-1][0]
+print(f"object size schedule (epoch, n_obj_lowres): {relax_schedule}")
+
+
+def _resize_lowres(obj, n_new):
+    """The timeseries script's _resize_object over the last two axes, i.e. for a batch of
+    frames: crop or zero-pad the object's own centred spectrum to n_new."""
+    n_old = obj.shape[-1]
+    if n_new == n_old:
+        return obj
+    spec = torch.fft.fftshift(torch.fft.fft2(obj, norm="ortho"), dim=(-2, -1))
+    if n_new > n_old:
+        out = torch.zeros(spec.shape[:-2] + (n_new, n_new), dtype=spec.dtype, device=spec.device)
+        lo = (n_new - n_old) // 2
+        out[..., lo : lo + n_old, lo : lo + n_old] = spec
+    else:
+        lo = (n_old - n_new) // 2
+        out = spec[..., lo : lo + n_new, lo : lo + n_new]
+    return torch.fft.ifft2(torch.fft.ifftshift(out, dim=(-2, -1)), norm="ortho") * (n_new / n_old)
+
+
+def _initial_object(n_frames, n):
     """The timeseries script's init, the same for every frame (same seed), so the frames
     differ only through their data."""
     torch.manual_seed(random_seed)
-    noise = torch.randn(n_obj_lowres, n_obj_lowres, dtype=torch.float32, device=torch_device) \
-        + 1j * torch.randn(n_obj_lowres, n_obj_lowres, dtype=torch.float32, device=torch_device)
+    noise = torch.randn(n, n, dtype=torch.float32, device=torch_device) \
+        + 1j * torch.randn(n, n, dtype=torch.float32, device=torch_device)
     if rpi_object_init == "random":                # the paper's init (its objects were random)
         obj = rpi_init_sigma * noise
     else:                                          # a transmission object sits near 1
@@ -460,21 +563,25 @@ def reconstruct_batch(measured, scale, floor, desc=""):
     Each frame gets its own Adam state, learning rate and ReduceLROnPlateau counters
     (torch defaults: betas 0.9/0.999, eps 1e-8; plateau threshold 1e-4 relative, eps 1e-8),
     so its trajectory is the one a sequential torch.optim.Adam + ReduceLROnPlateau run would
-    take. A frame stops when its lr falls below rpi_min_lr or its loss below rpi_loss_floor;
-    a frame whose loss or gradient goes non-finite stops before that step and keeps its last
+    take. The object grows on relax_schedule; at each grow the Adam moments restart, and with
+    rpi_relax_reset_lr the lr and plateau counters do too. A frame stops when its lr falls
+    below rpi_min_lr or its loss below rpi_loss_floor, but not before the schedule is done.
+    A frame whose loss or gradient goes non-finite stops before that step and keeps its last
     finite object (flagged). Finished frames leave the GPU batch once only compact_fraction
     of it is still running. `scale` (B,) multiplies each frame's predicted intensity, and
     `floor` (B,) is its Poisson noise floor (for progress only).
 
-    Returns numpy arrays: obj_lowres (B, n, n), final_loss, n_epochs, nonfinite, and trace,
-    the (epoch, median loss / floor, frames still running) every 20 epochs."""
+    Returns a dict: obj_lowres (list of (n, n) arrays; n is the cap unless the frame stopped
+    early), losses (list of per-epoch loss arrays), final_loss, n_epochs, nonfinite, and
+    trace, the (epoch, median loss / floor, frames still running) every 20 epochs."""
     beta1, beta2, adam_eps = 0.9, 0.999, 1e-8
     plateau_threshold, plateau_eps = 1e-4, 1e-8
     n_frames = measured.shape[0]
 
-    obj = _initial_object(n_frames)
+    obj = _initial_object(n_frames, relax_schedule[0][1])
     exp_avg = torch.zeros_like(torch.view_as_real(obj))
     exp_avg_sq = torch.zeros_like(exp_avg)
+    adam_start = 0                                       # epoch the Adam moments last restarted
     lr = torch.full((n_frames,), rpi_lr, device=torch_device)
     best = torch.full((n_frames,), float("inf"), device=torch_device)
     n_bad = torch.zeros(n_frames, dtype=torch.long, device=torch_device)
@@ -482,7 +589,8 @@ def reconstruct_batch(measured, scale, floor, desc=""):
     rows = torch.arange(n_frames, device=torch_device)   # batch index of each working row
     live = torch.ones(n_frames, dtype=torch.bool, device=torch_device)
 
-    out_obj = torch.empty_like(obj)
+    history = torch.full((n_frames, num_epochs), float("nan"), device=torch_device)
+    out_obj = [None] * n_frames
     out_loss = torch.full((n_frames,), float("nan"), device=torch_device)
     out_epochs = torch.zeros(n_frames, dtype=torch.long, device=torch_device)
     out_nonfinite = torch.zeros(n_frames, dtype=torch.bool, device=torch_device)
@@ -490,7 +598,8 @@ def reconstruct_batch(measured, scale, floor, desc=""):
 
     def retire(sel, n_epochs_run, nonfinite=False):
         r = rows[sel]
-        out_obj[r] = obj[sel]
+        for k, o in zip(r.tolist(), obj[sel].cpu().numpy().astype(np.complex64)):
+            out_obj[k] = o
         out_loss[r] = last_loss[sel]
         out_epochs[r] = n_epochs_run
         out_nonfinite[r] = nonfinite
@@ -505,6 +614,19 @@ def reconstruct_batch(measured, scale, floor, desc=""):
              floor) = (t[live] for t in (obj, exp_avg, exp_avg_sq, lr, best, n_bad, last_loss,
                                          rows, measured, scale, floor))
             live = live[live]
+
+        target = _schedule_size(epoch)
+        if target != obj.shape[-1]:
+            # Re-embed every frame's current spectrum in the new grid. obj is then a new
+            # optimization variable, so (as in the template) Adam starts afresh.
+            obj = _resize_lowres(obj, target)
+            exp_avg = torch.zeros_like(torch.view_as_real(obj))
+            exp_avg_sq = torch.zeros_like(exp_avg)
+            adam_start = epoch
+            if rpi_relax_reset_lr:
+                lr = torch.full_like(lr, rpi_lr)
+                best = torch.full_like(best, float("inf"))
+                n_bad = torch.zeros_like(n_bad)
 
         obj.requires_grad_(True)
         pred = simulate_rpi_diffraction(obj, probe_fit, n_dp, rpi_background_counts) * scale[:, None, None]
@@ -526,7 +648,7 @@ def reconstruct_batch(measured, scale, floor, desc=""):
             step = live[:, None, None, None]
             exp_avg = torch.where(step, torch.lerp(exp_avg, g, 1 - beta1), exp_avg)
             exp_avg_sq = torch.where(step, exp_avg_sq * beta2 + (1 - beta2) * g * g, exp_avg_sq)
-            t = epoch + 1                  # every running frame has stepped every epoch
+            t = epoch + 1 - adam_start     # every running frame has stepped every epoch since
             denom = exp_avg_sq.sqrt() / math.sqrt(1 - beta2 ** t) + adam_eps
             update = (lr / (1 - beta1 ** t))[:, None, None, None] * exp_avg / denom
             obj_real = torch.view_as_real(obj)
@@ -534,6 +656,7 @@ def reconstruct_batch(measured, scale, floor, desc=""):
 
             # ReduceLROnPlateau(mode="min", threshold_mode="rel"), one per frame.
             last_loss = torch.where(live, loss, last_loss)
+            history[rows[live], epoch] = loss[live]
             better = loss < best * (1 - plateau_threshold)
             best = torch.where(live & better, loss, best)
             n_bad = torch.where(live, torch.where(better, 0, n_bad + 1), n_bad)
@@ -542,23 +665,27 @@ def reconstruct_batch(measured, scale, floor, desc=""):
             lr = torch.where(decay & (lr - new_lr > plateau_eps), new_lr, lr)
             n_bad = torch.where(decay, 0, n_bad)
 
-            finished = live & ((loss < rpi_loss_floor) | (lr < rpi_min_lr))
-            if finished.any():
-                retire(finished, epoch + 1)
-                live = live & ~finished
+            if epoch >= relax_done_epoch:
+                finished = live & ((loss < rpi_loss_floor) | (lr < rpi_min_lr))
+                if finished.any():
+                    retire(finished, epoch + 1)
+                    live = live & ~finished
 
         if epoch % 20 == 0:
             ratio = float((loss / floor)[live].median()) if live.any() else float("nan")
             trace.append((epoch, ratio, int(live.sum())))
-            bar.set_postfix(running=trace[-1][2], loss_over_floor=f"{ratio:.3f}")
+            bar.set_postfix(running=trace[-1][2], loss_over_floor=f"{ratio:.3f}", nobj=obj.shape[-1])
     bar.close()
     if live.any():
         retire(live, num_epochs)
 
+    history = history.cpu().numpy()
+    n_epochs = out_epochs.cpu().numpy()
     return {
-        "obj_lowres": out_obj.cpu().numpy().astype(np.complex64),
+        "obj_lowres": out_obj,
+        "losses": [history[k, : n_epochs[k]].astype(np.float64) for k in range(n_frames)],
         "final_loss": out_loss.cpu().numpy(),
-        "n_epochs": out_epochs.cpu().numpy(),
+        "n_epochs": n_epochs,
         "nonfinite": out_nonfinite.cpu().numpy(),
         "trace": np.asarray(trace, dtype=np.float64),
     }
@@ -566,47 +693,109 @@ def reconstruct_batch(measured, scale, floor, desc=""):
 
 #%% ---------------------------------------------------------------- run every frame
 
-# One file for the whole scan, written after every batch, so a crash costs at most the
-# batch in progress. The folder name encodes most knobs; the ones it does not are stored as
-# attrs and checked, so a changed setup never silently reuses stale frames.
-frames_file = recon_dir / "rpi_frames.h5"
-frames_attrs = {
-    "n_obj_lowres": n_obj_lowres,
-    "probe_intensity": probe_intensity,
+# Each frame is saved in the single-frame layout as soon as its batch finishes:
+# recons/frameNNNN/recon_Niter{n}.h5 (object_lowres, object, probe, loss, attrs) plus the
+# object_mag/, object_ph/, probe_mag/ and loss/ previews tagged frameNNNN_, so a crash costs
+# at most the batch in progress. With reuse_saved_frames, frames already saved are loaded
+# instead of refitted. The folder name encodes most knobs; the ones it does not are stored
+# per frame and checked, so a changed setup never silently reuses stale frames.
+recons_dir = recon_dir / "recons"
+key_digits = len(str(n_pos - 1))
+run_attrs = {
     "num_epochs": num_epochs,
+    "rpi_lr": rpi_lr,
     "rpi_min_lr": rpi_min_lr,
+    "probe_intensity": probe_intensity,
+    "rpi_relax_reset_lr": rpi_relax_reset_lr,
     "random_seed": random_seed,
-    "init_recon_file": str(init_recon_file),
 }
-with h5py.File(frames_file, "a") as f:
-    if "done" in f and reuse_saved_frames:
-        stale = {k: (f.attrs.get(k), v) for k, v in frames_attrs.items() if f.attrs.get(k) != v}
-        if stale:
-            raise RuntimeError(f"{frames_file} was written with other settings {stale}; "
-                               f"set reuse_saved_frames = False or change recon_dir_suffix")
-    else:
-        for key in list(f.keys()):
-            del f[key]
-        f.create_dataset("object_lowres", shape=(n_pos, n_obj_lowres, n_obj_lowres), dtype=np.complex64)
-        f.create_dataset("final_loss", data=np.full(n_pos, np.nan))
-        f.create_dataset("n_epochs", data=np.zeros(n_pos, dtype=np.int64))
-        f.create_dataset("nonfinite", data=np.zeros(n_pos, dtype=bool))
-        f.create_dataset("done", data=np.zeros(n_pos, dtype=bool))
-        f.create_dataset("noise_floor", data=noise_floor_all)
-        f.create_dataset("counts", data=counts_all)
-        f.create_dataset("raw_frame_of_pos", data=frame_map)
-        f.attrs.update(frames_attrs)
-    done = f["done"][()]
+probe_save = probe_fit[None].cpu().numpy()    # (1, n_modes, n_dp, n_dp), as fitted
 
-todo = frame_indices[~done[frame_indices]]
-print(f"{len(frame_indices) - len(todo)} of {len(frame_indices)} frames already in {frames_file.name}; "
+
+def _frame_key(idx):
+    return f"frame{idx:0{key_digits}d}"
+
+
+def _load_saved_frame(key):
+    """(object_lowres, attrs, n_iter) from the newest complete save of frame `key`, or None
+    (the timeseries script's check). Complete means the h5 opens with its datasets and attrs
+    AND its loss plot exists: save_rpi_reconstruction writes that plot last, so a frame
+    interrupted mid-save is refitted rather than loaded with missing previews."""
+    saved = sorted((recons_dir / key).glob("recon_Niter*.h5"), key=lambda p: p.stat().st_mtime)
+    for path in reversed(saved):
+        try:
+            with h5py.File(path, "r") as f:
+                obj_lowres_np = f["object_lowres"][()]
+                n_iter = len(f["loss"])
+                attrs = dict(f.attrs)
+        except (OSError, KeyError):                    # truncated by an interrupt
+            continue
+        if "final_loss" in attrs and (recon_dir / "loss" / f"loss_{key}_Niter{n_iter}.png").exists():
+            return obj_lowres_np, attrs, n_iter
+    return None
+
+
+def _save_frame(idx, obj_lowres_np, losses, nonfinite):
+    """save_rpi_reconstruction for one fitted frame (its per-file print silenced)."""
+    key = _frame_key(idx)
+    n_now = obj_lowres_np.shape[-1]
+    with torch.no_grad():
+        obj_fullres = fourier_upsample_object(torch.as_tensor(obj_lowres_np, device=torch_device), n_dp)
+    changes = [(e, n) for e, n in relax_schedule if e < max(len(losses), 1)]
+    with contextlib.redirect_stdout(io.StringIO()):
+        save_rpi_reconstruction(
+            obj_lowres_np, obj_fullres, probe_save * np.sqrt(frame_scale[idx]), losses, recon_dir,
+            pixel_size_m=pixel_size_m, object_pixel_size_m=pixel_size_m * n_dp / n_now,
+            position_px=positions_all[idx][None], h5_dir=recons_dir / key, preview_tag=f"{key}_",
+            extra_attrs={
+                "frame_index": int(idx),
+                "final_loss": float(losses[-1]) if len(losses) else float("nan"),
+                "noise_floor": float(noise_floor_all[idx]),
+                "counts": float(counts_all[idx]),
+                "n_obj_lowres": int(n_now),
+                "achieved_R": (n_now / 2) / kp,
+                "nonfinite": bool(nonfinite),
+                "raw_line": int(frame_map[idx, 0]),
+                "raw_frame_in_line": int(frame_map[idx, 1]),
+                "frame_scale": float(frame_scale[idx]),
+                "wavelength_m": float(wavelength_m),
+                "detector_distance_m": float(det_dist_m),
+                "probe_fourier_radius_px": kp,
+                "relax_schedule_epochs": np.asarray([e for e, _ in changes], dtype=np.int64),
+                "relax_schedule_n_obj_lowres": np.asarray([n for _, n in changes], dtype=np.int64),
+                **run_attrs,
+            },
+        )
+
+
+n_sel = len(frame_indices)
+obj_lowres_sel = [None] * n_sel
+final_loss = np.full(n_sel, np.nan)
+n_epochs_sel = np.zeros(n_sel, dtype=int)
+nonfinite = np.zeros(n_sel, dtype=bool)
+todo = []
+for i, idx in enumerate(tqdm(frame_indices, desc="checking saved frames")):
+    saved = _load_saved_frame(_frame_key(idx)) if reuse_saved_frames else None
+    if saved is None:
+        todo.append(i)
+        continue
+    obj_lowres_sel[i], attrs, n_epochs_sel[i] = saved
+    stale = {k: (attrs.get(k), v) for k, v in run_attrs.items() if attrs.get(k) != v}
+    if stale:
+        raise RuntimeError(f"{_frame_key(idx)} was saved with other settings {stale}; "
+                           f"set reuse_saved_frames = False or change recon_dir_suffix")
+    final_loss[i], nonfinite[i] = attrs["final_loss"], attrs["nonfinite"]
+todo = np.asarray(todo, dtype=int)
+print(f"{n_sel - len(todo)} of {n_sel} frames already saved under {recons_dir}; "
       f"fitting {len(todo)} in batches of {frames_per_batch}")
+
 frame_scale_t = torch.as_tensor(frame_scale, device=torch_device)
 noise_floor_t = torch.as_tensor(noise_floor_all, dtype=torch.float32, device=torch_device)
 traces = []
 t_start = time.time()
 for b0 in range(0, len(todo), frames_per_batch):
-    idx = todo[b0 : b0 + frames_per_batch]
+    rows_b = todo[b0 : b0 + frames_per_batch]
+    idx = frame_indices[rows_b]
     t0 = time.time()
     res = reconstruct_batch(
         torch.as_tensor(patterns_all[idx], device=torch_device), frame_scale_t[idx],
@@ -614,25 +803,20 @@ for b0 in range(0, len(todo), frames_per_batch):
         desc=f"frames {idx[0]}-{idx[-1]} ({b0 // frames_per_batch + 1}/"
              f"{-(-len(todo) // frames_per_batch)})",
     )
-    with h5py.File(frames_file, "a") as f:
-        f["object_lowres"][idx] = res["obj_lowres"]
-        f["final_loss"][idx] = res["final_loss"]
-        f["n_epochs"][idx] = res["n_epochs"]
-        f["nonfinite"][idx] = res["nonfinite"]
-        f["done"][idx] = True
+    t1 = time.time()
+    for j, (i, k) in enumerate(zip(tqdm(rows_b, desc="saving", leave=False), idx)):
+        _save_frame(k, res["obj_lowres"][j], res["losses"][j], res["nonfinite"][j])
+        obj_lowres_sel[i] = res["obj_lowres"][j]
+        final_loss[i], n_epochs_sel[i] = res["final_loss"][j], res["n_epochs"][j]
+        nonfinite[i] = res["nonfinite"][j]
     traces.append(res["trace"])
     ratio = res["final_loss"] / noise_floor_all[idx]
-    print(f"  frames {idx[0]}-{idx[-1]}: {time.time() - t0:.0f} s, epochs median "
-          f"{np.median(res['n_epochs']):.0f} (max {res['n_epochs'].max()}), loss/floor median "
-          f"{np.nanmedian(ratio):.2f}, non-finite {res['nonfinite'].sum()}")
+    print(f"  frames {idx[0]}-{idx[-1]}: fit {t1 - t0:.0f} s, save {time.time() - t1:.0f} s, "
+          f"epochs median {np.median(res['n_epochs']):.0f} (max {res['n_epochs'].max()}), "
+          f"loss/floor median {np.nanmedian(ratio):.2f}, non-finite {res['nonfinite'].sum()}")
 if len(todo):
-    print(f"{len(todo)} frames in {(time.time() - t_start) / 60:.1f} min -> {frames_file}")
+    print(f"{len(todo)} frames in {(time.time() - t_start) / 60:.1f} min -> {recons_dir}")
 
-with h5py.File(frames_file, "r") as f:
-    obj_lowres_sel = f["object_lowres"][frame_indices]
-    final_loss = f["final_loss"][frame_indices]
-    n_epochs_sel = f["n_epochs"][frame_indices]
-    nonfinite = f["nonfinite"][frame_indices]
 loss_ratio = final_loss / noise_floor_all[frame_indices]
 print(f"final loss / Poisson floor: median {np.nanmedian(loss_ratio):.2f}, "
       f"5-95% {np.nanpercentile(loss_ratio, 5):.2f}-{np.nanpercentile(loss_ratio, 95):.2f}; "
@@ -640,12 +824,14 @@ print(f"final loss / Poisson floor: median {np.nanmedian(loss_ratio):.2f}, "
 n_overfit = int((loss_ratio < 0.7).sum())
 if n_overfit:
     print(f"  NOTE: {n_overfit} frames end well below their Poisson floor (< 0.7 x) -- the fit "
-          f"is absorbing shot noise. Lower rpi_resolution_ratio.")
+          f"is absorbing shot noise. Lower rpi_relax_max_ratio or rpi_resolution_ratio.")
 
 if traces:
     fig, ax = plt.subplots(figsize=(6, 4))
     for tr in traces:
         ax.semilogy(tr[:, 0], tr[:, 1], lw=0.8)
+    for e, _ in relax_schedule[1:]:
+        ax.axvline(e, color="0.85", lw=0.8, zorder=0)        # object grows
     ax.axhline(1, color="0.5", ls="--", lw=1)
     ax.set_xlabel("epoch")
     ax.set_ylabel("median loss / Poisson floor (running frames)")
@@ -655,137 +841,372 @@ if traces:
     plt.show()
 
 
-#%% ---------------------------------------------------------------- stitch
+#%% ---------------------------------------------------------------- stitching
 
-n_sel = len(frame_indices)
-canvas_shape = step_object.shape
-pos_tl = positions_all[frame_indices] + step_origin    # patch centres, top-left origin (pty-chi)
-pos_tl_t = torch.as_tensor(pos_tl, dtype=torch.float32, device=torch_device)
-w_t = torch.as_tensor(weight_np, device=torch_device)
 cdtype = get_default_complex_dtype()
-
-with torch.no_grad():
-    obj_lowres_t = torch.as_tensor(obj_lowres_sel, device=torch_device)
-    frames_full = torch.cat([fourier_upsample_object(obj_lowres_t[i : i + 2048], n_dp)
-                             for i in range(0, n_sel, 2048)])          # (n_sel, n_dp, n_dp)
-
-# (a) Greedy pass in scan order: each frame's phase offset against the frames before it
-# (integer placement, the same rounding as place_patches_integer).
-frames_np = frames_full.cpu().numpy()
-top = np.round(pos_tl - (n_dp - 1) / 2).astype(int)
-assert (top >= 0).all() and (top + n_dp <= np.array(canvas_shape)).all(), \
-    "a frame falls off the step-scan object's canvas"
-num_np = np.zeros(canvas_shape, dtype=np.complex128)
-phase0 = np.zeros(n_sel)
-for b in range(n_sel):
-    win = (slice(top[b, 0], top[b, 0] + n_dp), slice(top[b, 1], top[b, 1] + n_dp))
-    c = np.vdot(num_np[win], weight_np * frames_np[b])
-    phase0[b] = np.angle(c) if abs(c) > 0 else 0.0
-    num_np[win] += weight_np * frames_np[b] * np.exp(-1j * phase0[b])
-
-# (b) Leave-one-out passes: each frame against all the OTHER frames on its window (its own
-# noise would otherwise pull it toward its current phase), optionally with a linear ramp.
+canvas_shape = step_object.shape
+w_t = torch.as_tensor(weight_np, device=torch_device)
 yy = (torch.arange(n_dp, device=torch_device) - (n_dp - 1) / 2)[:, None].expand(n_dp, n_dp)
 xx = (torch.arange(n_dp, device=torch_device) - (n_dp - 1) / 2)[None, :].expand(n_dp, n_dp)
-phase = torch.as_tensor(phase0, dtype=torch.float32, device=torch_device)
-ramp = torch.zeros((n_sel, 2), dtype=torch.float32, device=torch_device)   # cycles/px (y, x)
 
 
-def _gauged():
-    ph = phase[:, None, None] + 2 * np.pi * (ramp[:, 0, None, None] * yy + ramp[:, 1, None, None] * xx)
-    return frames_full * torch.exp(-1j * ph)
+def upsample_frames(obj_lowres_list):
+    """Every frame's object on the full n_dp grid (fourier_upsample_object), one size group
+    at a time: a frame that stopped early can be smaller than the cap."""
+    out = torch.empty((len(obj_lowres_list), n_dp, n_dp), dtype=cdtype, device=torch_device)
+    sizes = np.array([o.shape[-1] for o in obj_lowres_list])
+    with torch.no_grad():
+        for n in np.unique(sizes):
+            group = np.flatnonzero(sizes == n)
+            for g0 in range(0, len(group), 2048):
+                g = group[g0 : g0 + 2048]
+                lowres = torch.as_tensor(np.stack([obj_lowres_list[k] for k in g]), device=torch_device)
+                out[torch.as_tensor(g, device=torch_device)] = fourier_upsample_object(lowres, n_dp)
+    return out
 
 
+def stitch_frames(frames_full, pos_tl, label):
+    """Combine the frames at patch centres `pos_tl` (pixels from the top-left corner of a
+    canvas of the step-scan object's shape, pty-chi's convention):
+      (a) a greedy pass in scan order fits each frame's phase offset against the frames
+          before it (integer placement, the same rounding as place_patches_integer);
+      (b) stitch_phase_passes leave-one-out passes refit it against all the OTHER frames on
+          its window (its own noise would otherwise pull it toward its current phase),
+          optionally with a linear ramp;
+      (c) the final image with subpixel placement (Fourier shift), weighted by the probe
+          intensity.
+    Returns a dict with the image, the summed weight, the covered mask, the phase offsets and
+    ramps, and the gauge-fixed frames."""
+    n_frames = len(frames_full)
+    pos_t = torch.as_tensor(pos_tl, dtype=torch.float32, device=torch_device)
+    frames_np = frames_full.cpu().numpy()
+
+    top = np.round(pos_tl - (n_dp - 1) / 2).astype(int)
+    assert (top >= 0).all() and (top + n_dp <= np.array(canvas_shape)).all(), \
+        f"{label}: a frame falls off the step-scan object's canvas"
+    num_np = np.zeros(canvas_shape, dtype=np.complex128)
+    phase0 = np.zeros(n_frames)
+    for b in range(n_frames):
+        win = (slice(top[b, 0], top[b, 0] + n_dp), slice(top[b, 1], top[b, 1] + n_dp))
+        c = np.vdot(num_np[win], weight_np * frames_np[b])
+        phase0[b] = np.angle(c) if abs(c) > 0 else 0.0
+        num_np[win] += weight_np * frames_np[b] * np.exp(-1j * phase0[b])
+
+    phase = torch.as_tensor(phase0, dtype=torch.float32, device=torch_device)
+    ramp = torch.zeros((n_frames, 2), dtype=torch.float32, device=torch_device)   # cycles/px (y, x)
+
+    def gauged():
+        ph = phase[:, None, None] + 2 * np.pi * (ramp[:, 0, None, None] * yy + ramp[:, 1, None, None] * xx)
+        return frames_full * torch.exp(-1j * ph)
+
+    with torch.no_grad():
+        for it in range(stitch_phase_passes):
+            contrib = w_t * gauged()
+            num = place_patches_integer(torch.zeros(canvas_shape, dtype=cdtype, device=torch_device),
+                                        pos_t, contrib)
+            others = extract_patches_integer(num, pos_t, (n_dp, n_dp)) - contrib
+            cross = w_t * gauged() * others.conj()                 # (n_frames, n_dp, n_dp)
+            d_offset = torch.angle(cross.sum(dim=(-2, -1)))
+            phase += d_offset
+            if stitch_fit_ramp:
+                # Weighted least squares of the residual phase map: a + 2 pi (gy y + gx x).
+                resid = torch.angle(cross * torch.exp(-1j * d_offset)[:, None, None])
+                wgt = cross.abs()
+                basis = torch.stack([torch.ones_like(yy), 2 * np.pi * yy, 2 * np.pi * xx])   # (3, n, n)
+                lhs = torch.einsum("bij,pij,qij->bpq", wgt, basis, basis)
+                rhs = torch.einsum("bij,pij,bij->bp", wgt, basis, resid)
+                sol = torch.linalg.solve(lhs + 1e-9 * torch.eye(3, device=torch_device), rhs)
+                phase += sol[:, 0]
+                ramp += sol[:, 1:]
+            print(f"  {label} phase pass {it + 1}/{stitch_phase_passes}: offset change rms "
+                  f"{float(d_offset.square().mean().sqrt()):.4f} rad"
+                  + (f", |ramp| median {float(ramp.norm(dim=1).median()):.2e} cyc/px"
+                     if stitch_fit_ramp else ""))
+
+        contrib = w_t * gauged()
+        num = place_patches_fourier_shift(torch.zeros(canvas_shape, dtype=cdtype, device=torch_device),
+                                          pos_t, contrib, adjoint_mode=False)
+        den = place_patches_fourier_shift(torch.zeros(canvas_shape, dtype=cdtype, device=torch_device),
+                                          pos_t, w_t.to(cdtype).expand(n_frames, -1, -1).contiguous(),
+                                          adjoint_mode=False).real.clamp_min(0)
+        covered = den > stitch_min_weight
+        stitched = torch.where(covered, num / den.clamp_min(1e-12), torch.zeros_like(num))
+        frames_gauged = gauged()
+    print(f"{label}: stitched {n_frames} frames onto {canvas_shape}; covered "
+          f"{covered.float().mean().item() * 100:.1f}% of the canvas")
+    return {
+        "object": stitched.cpu().numpy(),
+        "weight": den.cpu().numpy(),
+        "covered": covered.cpu().numpy(),
+        "phase_offset": phase.cpu().numpy(),
+        "ramp": ramp.cpu().numpy(),
+        "frames_gauged": frames_gauged,
+        "pos_tl": np.asarray(pos_tl, dtype=np.float64),
+    }
+
+
+frames_full = upsample_frames(obj_lowres_sel)             # (n_sel, n_dp, n_dp)
+stitch = {}
+
+
+#%% ---------------------------------------------------------------- stitch (a): step-scan positions
+
+pos_tl_stepscan = positions_all[frame_indices] + step_origin    # patch centres, top-left origin
+stitch["stepscanpos"] = stitch_frames(frames_full, pos_tl_stepscan, "stepscanpos")
+
+# Each frame against the step-scan object on the same window (weighted, means removed).
 with torch.no_grad():
-    for it in range(stitch_phase_passes):
-        contrib = w_t * _gauged()
-        num = place_patches_integer(torch.zeros(canvas_shape, dtype=cdtype, device=torch_device),
-                                    pos_tl_t, contrib)
-        others = extract_patches_integer(num, pos_tl_t, (n_dp, n_dp)) - contrib
-        cross = w_t * _gauged() * others.conj()                 # (n_sel, n_dp, n_dp)
-        d_offset = torch.angle(cross.sum(dim=(-2, -1)))
-        phase += d_offset
-        if stitch_fit_ramp:
-            # Weighted least squares of the residual phase map: a + 2 pi (gy y + gx x).
-            resid = torch.angle(cross * torch.exp(-1j * d_offset)[:, None, None])
-            wgt = cross.abs()
-            basis = torch.stack([torch.ones_like(yy), 2 * np.pi * yy, 2 * np.pi * xx])   # (3, n, n)
-            lhs = torch.einsum("bij,pij,qij->bpq", wgt, basis, basis)
-            rhs = torch.einsum("bij,pij,bij->bp", wgt, basis, resid)
-            sol = torch.linalg.solve(lhs + 1e-9 * torch.eye(3, device=torch_device), rhs)
-            phase += sol[:, 0]
-            ramp += sol[:, 1:]
-        print(f"  phase pass {it + 1}/{stitch_phase_passes}: offset change rms "
-              f"{float(d_offset.square().mean().sqrt()):.4f} rad"
-              + (f", |ramp| median {float(ramp.norm(dim=1).median()):.2e} cyc/px"
-                 if stitch_fit_ramp else ""))
-
-    # (c) Final image with subpixel placement (Fourier shift), as the step-scan model does.
-    contrib = w_t * _gauged()
-    num = place_patches_fourier_shift(torch.zeros(canvas_shape, dtype=cdtype, device=torch_device),
-                                      pos_tl_t, contrib, adjoint_mode=False)
-    den = place_patches_fourier_shift(torch.zeros(canvas_shape, dtype=cdtype, device=torch_device),
-                                      pos_tl_t, w_t.to(cdtype).expand(n_sel, -1, -1).contiguous(),
-                                      adjoint_mode=False).real.clamp_min(0)
-    covered = den > stitch_min_weight
-    stitched = torch.where(covered, num / den.clamp_min(1e-12), torch.zeros_like(num))
-
-    # Each frame against the step-scan object on the same window (weighted, means removed).
     step_t = torch.as_tensor(step_object, device=torch_device)
-    step_crops = extract_patches_fourier_shift(step_t, pos_tl_t, (n_dp, n_dp))
-    gauged = _gauged()
+    step_crops = extract_patches_fourier_shift(
+        step_t, torch.as_tensor(pos_tl_stepscan, dtype=torch.float32, device=torch_device), (n_dp, n_dp))
+    gauged = stitch["stepscanpos"]["frames_gauged"]
     wsum = w_t.sum()
     a = gauged - (w_t * gauged).sum(dim=(-2, -1), keepdim=True) / wsum
     s = step_crops - (w_t * step_crops).sum(dim=(-2, -1), keepdim=True) / wsum
     frame_corr = ((w_t * a * s.conj()).sum(dim=(-2, -1)).abs()
                   / ((w_t * a.abs() ** 2).sum(dim=(-2, -1)) * (w_t * s.abs() ** 2).sum(dim=(-2, -1))).sqrt())
-
-stitched = stitched.cpu().numpy()
-den_np = den.cpu().numpy()
-covered_np = covered.cpu().numpy()
-phase_np = phase.cpu().numpy()
-ramp_np = ramp.cpu().numpy()
 frame_corr = frame_corr.cpu().numpy()
-print(f"stitched {n_sel} frames onto {canvas_shape}; covered {covered_np.mean() * 100:.1f}% of the canvas; "
-      f"frame vs step-scan correlation: median {np.median(frame_corr):.3f}, "
+print(f"frame vs step-scan correlation: median {np.median(frame_corr):.3f}, "
       f"5% {np.percentile(frame_corr, 5):.3f}")
+
+
+#%% ---------------------------------------------------------------- stitch (b): positions from phase correlation
+
+def neighbour_pairs():
+    """(a, b) rows of frame_indices whose frames overlap, from the scan order alone:
+    consecutive frames of a line (kind 0), and frames of adjacent lines recorded at the same
+    raw frame-in-line index (kind 1). No position value is used."""
+    row_of = {p: i for i, p in enumerate(frame_indices)}
+    pairs, kinds = [], []
+    for line, idx in enumerate(pos_lines):
+        rows = [row_of[p] for p in idx if p in row_of]
+        pairs += list(zip(rows[:-1], rows[1:]))
+        kinds += [0] * max(len(rows) - 1, 0)
+        if line + 1 < len(pos_lines):
+            below = {frame_map[p, 1]: row_of[p] for p in pos_lines[line + 1] if p in row_of}
+            for p in idx:
+                if p in row_of and frame_map[p, 1] in below:
+                    pairs.append((row_of[p], below[frame_map[p, 1]]))
+                    kinds.append(1)
+    return np.asarray(pairs, dtype=np.int64).reshape(-1, 2), np.asarray(kinds, dtype=np.int64)
+
+
+_n2 = 2 * n_dp                          # zero-padded, so the correlations do not wrap
+_lag = torch.fft.fftfreq(_n2, 1 / _n2, device=torch_device)       # 0, 1, ..., -1 (integer lags)
+_lag_y, _lag_x = torch.meshgrid(_lag, _lag, indexing="ij")
+
+
+def _padded_fft(x):
+    out = torch.zeros(x.shape[:-2] + (_n2, _n2), dtype=cdtype, device=torch_device)
+    out[..., :n_dp, :n_dp] = x
+    return torch.fft.fft2(out)
+
+
+def _xcorr(fx, fy):                     # sum_r x(r) conj(y(r - s)), for every shift s
+    return torch.fft.ifft2(fx * fy.conj())
+
+
+def ncc_maps(frames, pairs):
+    """(len(pairs), 2 n_dp, 2 n_dp) masked normalized cross-correlation maps (Padfield,
+    IEEE Trans. Image Process. 21, 2303 (2012)) of the two complex frames of each (a, b)
+    pair over the illuminated support: at every trial shift s (wrapped lags), the |Pearson
+    correlation| of frame a and frame b shifted by s, over the pixels where both supports
+    overlap. Zero where the overlap is below register_min_overlap of full. Plain phase
+    correlation does not work here: both frames carry the same illumination window at the
+    same place, so the window's own peak at zero shift wins (every shift came out ~0)."""
+    supp = torch.as_tensor(weight_np > 0, device=torch_device).to(cdtype)
+    f_supp = _padded_fft(supp)
+    overlap = _xcorr(f_supp, f_supp).real
+    tried = overlap >= register_min_overlap * overlap.max()
+    overlap = overlap.clamp_min(1.0)
+    fa = supp * frames[torch.as_tensor(pairs[:, 0], device=torch_device)]
+    fb = supp * frames[torch.as_tensor(pairs[:, 1], device=torch_device)]
+    ffa, ffb = _padded_fft(fa), _padded_fft(fb)
+    sum_a = _xcorr(ffa, f_supp)                          # sum of a over the overlap
+    sum_b_conj = _xcorr(f_supp, ffb)                     # conj(sum of shifted b over it)
+    cross = _xcorr(ffa, ffb) - sum_a * sum_b_conj / overlap
+    var_a = _xcorr(_padded_fft(fa.abs() ** 2), f_supp).real - sum_a.abs() ** 2 / overlap
+    var_b = _xcorr(f_supp, _padded_fft(fb.abs() ** 2)).real - sum_b_conj.abs() ** 2 / overlap
+    ncc = cross.abs() / (var_a.clamp_min(0) * var_b.clamp_min(0)).sqrt().clamp_min(1e-30)
+    return torch.where(tried, ncc, torch.zeros_like(ncc))
+
+
+def _subpixel_peak(maps, allowed):
+    """(shift (n, 2), height (n,)) of each map's highest point inside `allowed`, refined by a
+    parabola through its neighbours along each axis."""
+    flat = torch.where(allowed, maps, torch.zeros_like(maps)).reshape(len(maps), -1)
+    peak = flat.argmax(dim=1)
+    iy, ix = peak // _n2, peak % _n2
+    rows = torch.arange(len(maps), device=torch_device)
+    c0 = flat[rows, peak]
+
+    def at(dy, dx):
+        return flat[rows, ((iy + dy) % _n2) * _n2 + (ix + dx) % _n2]
+
+    def vertex(cm, cp):
+        curv = cm - 2 * c0 + cp
+        return torch.where(curv < 0, 0.5 * (cm - cp) / curv.clamp_max(-1e-12), torch.zeros_like(c0))
+
+    shift = torch.stack([_lag[iy] + vertex(at(-1, 0), at(1, 0)), _lag[ix] + vertex(at(0, -1), at(0, 1))], -1)
+    return shift.cpu().numpy(), c0.cpu().numpy()
+
+
+def register_pairs(frames, pairs, kinds, batch=512):
+    """Shift p_b - p_a for each (a, b) pair, its match quality (the correlation peak), and
+    the raster step of each pair kind. The step is the peak of the kind's AVERAGE correlation
+    map outside register_exclude_px of zero; each pair is then searched within
+    register_window_px of it (see the knob block for why)."""
+    shifts = np.zeros((len(pairs), 2))
+    quality = np.zeros(len(pairs))
+    steps = {}
+    with torch.no_grad():
+        for kind in np.unique(kinds):
+            sel = np.flatnonzero(kinds == kind)
+            mean_map = torch.zeros((_n2, _n2), device=torch_device)
+            for j0 in range(0, len(sel), batch):
+                mean_map += ncc_maps(frames, pairs[sel[j0 : j0 + batch]]).sum(dim=0) / len(sel)
+            far = _lag_y ** 2 + _lag_x ** 2 >= register_exclude_px ** 2
+            step, _ = _subpixel_peak(mean_map[None], far[None])
+            steps[int(kind)] = step[0]
+            window = ((_lag_y - float(step[0, 0])) ** 2 + (_lag_x - float(step[0, 1])) ** 2
+                      <= register_window_px ** 2)
+            for j0 in range(0, len(sel), batch):
+                maps = ncc_maps(frames, pairs[sel[j0 : j0 + batch]])
+                s, q = _subpixel_peak(maps, window.expand_as(maps))
+                shifts[sel[j0 : j0 + batch]], quality[sel[j0 : j0 + batch]] = s, q
+    return shifts, quality, steps
+
+
+def solve_positions(n_frames, pairs, kinds, shifts, quality, steps):
+    """Positions (n_frames, 2), mean zero, from the pairwise shifts p_b - p_a: weighted least
+    squares (normal equations, y and x together). Pairs below register_min_corr get no
+    weight, and three reweighting passes downweight pairs that disagree with the solution by
+    more than register_resid_px. The prior asks every pair for the raster step of its kind,
+    so a frame with no usable pair (featureless sample) stays on the raster instead of
+    drifting. Returns (positions, pair weights, pair residuals)."""
+    a, b = pairs[:, 0], pairs[:, 1]
+    good = quality >= register_min_corr
+    if not good.any():
+        raise RuntimeError(f"no pair reaches register_min_corr = {register_min_corr}")
+    prior = np.stack([steps[int(k)] for k in kinds])
+    w_prior = register_prior_weight * np.median(quality[good])
+    w_data = np.where(good, quality, 0.0)
+    n_pairs = len(pairs)
+    # Difference operator p_b - p_a; frame 0 is held at 0 (one translation is free).
+    diff_op = coo_matrix((np.r_[np.ones(n_pairs), -np.ones(n_pairs)],
+                          (np.r_[np.arange(n_pairs), np.arange(n_pairs)], np.r_[b, a])),
+                         shape=(n_pairs, n_frames)).tocsr()[:, 1:]
+    robust = np.ones(n_pairs)
+    for _ in range(3):
+        w_pair = w_data * robust
+        normal = (diff_op.T @ diags(w_pair + w_prior) @ diff_op
+                  + 1e-9 * diags(np.ones(n_frames - 1))).tocsc()
+        rhs = diff_op.T @ (w_pair[:, None] * shifts + w_prior * prior)
+        pos = np.vstack([np.zeros((1, 2)), spsolve(normal, rhs)])
+        resid = np.linalg.norm((pos[b] - pos[a]) - shifts, axis=1)
+        robust = 1.0 / np.maximum(1.0, resid / register_resid_px)
+    return pos - pos.mean(axis=0), w_data * robust, resid
+
+
+pairs, pair_kind = neighbour_pairs()
+pair_shift, pair_quality, raster_steps = register_pairs(frames_full, pairs, pair_kind)
+pos_phasecorr, pair_weight, pair_resid = solve_positions(n_sel, pairs, pair_kind, pair_shift,
+                                                         pair_quality, raster_steps)
+n_good = int((pair_quality >= register_min_corr).sum())
+print(f"frame correlation: {len(pairs)} pairs ({(pair_kind == 0).sum()} along lines, "
+      f"{(pair_kind == 1).sum()} across), {n_good} with quality >= {register_min_corr}; raster "
+      f"step (y, x) along {np.round(raster_steps.get(0, [np.nan] * 2), 2)}, "
+      f"across {np.round(raster_steps.get(1, [np.nan] * 2), 2)} px")
+
+# One global translation onto the step-scan canvas, for the side-by-side comparison only:
+# it moves the whole image, it does not change it.
+translation = (pos_tl_stepscan - pos_phasecorr).mean(axis=0)
+pos_tl_phasecorr = pos_phasecorr + translation
+pos_diff = pos_tl_phasecorr - pos_tl_stepscan
+affine, *_ = np.linalg.lstsq(np.c_[pos_phasecorr, np.ones(n_sel)], pos_tl_stepscan, rcond=None)
+affine_resid = np.c_[pos_phasecorr, np.ones(n_sel)] @ affine - pos_tl_stepscan
+print(f"phasecorr vs step-scan positions: rms difference (y, x) "
+      f"{np.round(np.sqrt((pos_diff ** 2).mean(axis=0)), 3)} px after the translation, "
+      f"{np.round(np.sqrt((affine_resid ** 2).mean(axis=0)), 3)} px after an affine fit; "
+      f"affine linear part (step-scan from phasecorr) {np.round(affine[:2].T, 4).tolist()}")
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+q = axes[0].quiver(pos_tl_stepscan[:, 1], pos_tl_stepscan[:, 0], pos_diff[:, 1], -pos_diff[:, 0],
+                   np.hypot(*pos_diff.T), angles="xy", scale_units="xy", scale=0.1, cmap="viridis", width=0.002)
+fig.colorbar(q, ax=axes[0], label="|phasecorr - step-scan| [px]")
+axes[0].set_aspect("equal")
+axes[0].invert_yaxis()
+axes[0].set_title("phasecorr - step-scan positions (arrows x10), after one translation", fontsize=9)
+axes[1].hist(pair_quality, bins=50, color="0.5")
+axes[1].axvline(register_min_corr, color="red", ls="--", lw=1)
+axes[1].set_xlabel("pair match quality")
+axes[1].set_ylabel("pairs")
+plt.tight_layout()
+fig.savefig(recon_dir / f"positions_phasecorr{run_tag}.png", dpi=120, bbox_inches="tight")
+plt.show()
+
+stitch["phasecorr"] = stitch_frames(frames_full, pos_tl_phasecorr, "phasecorr")
 
 
 #%% ---------------------------------------------------------------- compare with the step-scan object
 
 bbox = scan_bbox_slice(canvas_shape, positions_all[frame_indices])
-st_crop = stitched[bbox]
 ss_crop = step_object[bbox]
-cov_crop = covered_np[bbox]
-# One global phase between the two (the stitched image's gauge is arbitrary).
-st_crop = st_crop * np.exp(1j * np.angle(np.vdot(st_crop[cov_crop], ss_crop[cov_crop])))
-
-# Registration of the stitched image onto the step-scan object: ~0 px if the frames sit
-# where the step-scan model puts them.
-reg_shift, _, _ = phase_cross_correlation(ss_crop - ss_crop.mean(), st_crop - st_crop.mean(),
-                                          upsample_factor=20, normalization=None)
-print(f"stitched vs step-scan registration shift (row, col): {np.round(reg_shift, 2)} px")
-
 phase_lim = np.percentile(np.angle(ss_crop), [1, 99])
 mod_lim = np.percentile(np.abs(ss_crop), [1, 99])
-tall = st_crop.shape[0] > st_crop.shape[1]
-fig, axes = plt.subplots(2, 2, figsize=(10, 12) if tall else (14, 7))
-panels = [
-    (np.angle(st_crop), f"stitched single-frame RPI, phase ({n_sel} frames)", phase_lim),
-    (np.angle(ss_crop), "step-scan LSQML, phase", phase_lim),
-    (np.abs(st_crop), "stitched single-frame RPI, modulus", mod_lim),
-    (np.abs(ss_crop), "step-scan LSQML, modulus", mod_lim),
-]
-for ax, (img, title, clim) in zip(axes.T.ravel() if tall else axes.ravel(), panels):
-    im = ax.imshow(img, cmap="gray", vmin=clim[0], vmax=clim[1])
-    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    ax.set_title(title, fontsize=9)
-    ax.set_xticks([]), ax.set_yticks([])
-fig.suptitle(f"{scan}: R = {achieved_R:.2f} ({object_pixel_size_m * 1e9:.0f} nm object pitch), "
-             f"pixel {pixel_size_m * 1e9:.1f} nm")
-plt.tight_layout()
-fig.savefig(recon_dir / f"compare_stepscan{run_tag}.png", dpi=150, bbox_inches="tight")
-plt.show()
+tall = ss_crop.shape[0] > ss_crop.shape[1]
+
+
+def compare_with_stepscan(method):
+    """Figures of one stitched image against the step-scan object over the scan's bounding
+    box: phase and modulus side by side, and the phase FRC."""
+    res = stitch[method]
+    st_crop = res["object"][bbox]
+    cov_crop = res["covered"][bbox]
+    # One global phase between the two (the stitched image's gauge is arbitrary).
+    st_crop = st_crop * np.exp(1j * np.angle(np.vdot(st_crop[cov_crop], ss_crop[cov_crop])))
+    res["crop"] = st_crop
+    # ~0 px when the frames sit where the step-scan model puts them.
+    res["registration_shift_px"], _, _ = phase_cross_correlation(
+        ss_crop - ss_crop.mean(), st_crop - st_crop.mean(), upsample_factor=20, normalization=None)
+    print(f"{method}: registration shift onto the step-scan object (row, col) "
+          f"{np.round(res['registration_shift_px'], 2)} px")
+
+    fig, axes = plt.subplots(2, 2, figsize=(10, 12) if tall else (14, 7))
+    panels = [
+        (np.angle(st_crop), f"stitched single-frame RPI ({method}), phase", phase_lim),
+        (np.angle(ss_crop), "step-scan LSQML, phase", phase_lim),
+        (np.abs(st_crop), f"stitched single-frame RPI ({method}), modulus", mod_lim),
+        (np.abs(ss_crop), "step-scan LSQML, modulus", mod_lim),
+    ]
+    for ax, (img, title, clim) in zip(axes.T.ravel() if tall else axes.ravel(), panels):
+        im = ax.imshow(img, cmap="gray", vmin=clim[0], vmax=clim[1])
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        ax.set_title(title, fontsize=9)
+        ax.set_xticks([]), ax.set_yticks([])
+    fig.suptitle(f"{scan}: {n_sel} frames, object grid {relax_schedule[0][1]} -> "
+                 f"{relax_schedule[-1][1]} px, pixel {pixel_size_m * 1e9:.1f} nm")
+    plt.tight_layout()
+    fig.savefig(recon_dir / f"compare_stepscan_{method}{run_tag}.png", dpi=150, bbox_inches="tight")
+    plt.show()
+
+    if min(st_crop.shape) >= 64 and cov_crop.all():
+        st_d, _, _ = remove_phase_ramp(st_crop)
+        ss_d, _, _ = remove_phase_ramp(ss_crop)
+        freq, frc, n_ring = fourier_ring_correlation(np.angle(st_d), np.angle(ss_d), pixel_size_m)
+        fig, ax = plt.subplots(figsize=(6, 4.5))
+        plot_frc(freq, frc, threshold=frc_half_bit_threshold(n_ring),
+                 labels=[f"stitched RPI ({method}) vs step-scan (phase)"], title=f"{scan} phase FRC",
+                 ax=ax, resolution_in_label=True)
+        plt.tight_layout()
+        fig.savefig(recon_dir / f"frc_{method}{run_tag}.png", dpi=120, bbox_inches="tight")
+        plt.show()
+    else:
+        print(f"{method}: FRC skipped -- the compared area is smaller than 64 px or not fully covered")
+
+
+for method in stitch:
+    compare_with_stepscan(method)
 
 # Per-frame diagnostics at the scan positions.
 pos_um = positions_all[frame_indices] * pixel_size_m * 1e6
@@ -810,7 +1231,7 @@ plt.show()
 lit = weight_np > 0
 lit_rows, lit_cols = np.where(lit.any(axis=1))[0], np.where(lit.any(axis=0))[0]
 lit_box = (slice(lit_rows[0], lit_rows[-1] + 1), slice(lit_cols[0], lit_cols[-1] + 1))
-gauged_np = gauged.cpu().numpy()
+gauged_np = stitch["stepscanpos"]["frames_gauged"].cpu().numpy()
 step_crops_np = step_crops.cpu().numpy()
 n_show = min(6, n_sel)
 show = np.linspace(0, n_sel - 1, n_show).astype(int)
@@ -836,60 +1257,68 @@ plt.show()
 print(f"single frame vs step-scan crop shifts (row, col): {np.round(frame_shifts, 2).tolist()}")
 
 
-#%% ---------------------------------------------------------------- FRC against the step-scan object
-
-if min(st_crop.shape) >= 64 and cov_crop.all():
-    st_d, _, _ = remove_phase_ramp(st_crop)
-    ss_d, _, _ = remove_phase_ramp(ss_crop)
-    freq, frc, n_ring = fourier_ring_correlation(np.angle(st_d), np.angle(ss_d), pixel_size_m)
-    fig, ax = plt.subplots(figsize=(6, 4.5))
-    plot_frc(freq, frc, threshold=frc_half_bit_threshold(n_ring),
-             labels=["stitched RPI vs step-scan (phase)"], title=f"{scan} phase FRC", ax=ax,
-             resolution_in_label=True)
-    plt.tight_layout()
-    fig.savefig(recon_dir / f"frc_stitched_vs_stepscan{run_tag}.png", dpi=120, bbox_inches="tight")
-    plt.show()
-else:
-    print("FRC skipped: the compared area is smaller than 64 px or not fully covered")
-
-
 #%% ---------------------------------------------------------------- save
 
-with h5py.File(recon_dir / f"rpi_stitched{run_tag}.h5", "w") as f:
-    # Same layout as a Pty-Chi recon_Niter*.h5 where it overlaps, so the readers in this repo
-    # (e.g. FRC_figs4paper.load_step_recon) open it as is.
-    f.create_dataset("object", data=stitched[None].astype(np.complex64))
-    f.create_dataset("weight", data=den_np.astype(np.float32))
-    f.create_dataset("probe", data=probe.numpy().astype(np.complex64))
-    f.create_dataset("positions_px", data=positions_all[frame_indices].astype(np.float32))
-    f.create_dataset("obj_pixel_size_m", data=np.float64(pixel_size_m))
-    f.create_dataset("frame_indices", data=frame_indices)
-    f.create_dataset("raw_frame_of_pos", data=frame_map[frame_indices])
-    f.create_dataset("phase_offset_rad", data=phase_np)
-    f.create_dataset("ramp_cycles_per_px", data=ramp_np)
-    f.create_dataset("final_loss", data=final_loss)
-    f.create_dataset("noise_floor", data=noise_floor_all[frame_indices])
-    f.create_dataset("n_epochs", data=n_epochs_sel)
-    f.create_dataset("nonfinite", data=nonfinite)
-    f.create_dataset("frame_corr_stepscan", data=frame_corr)
-    # [[row_start, row_stop], [col_start, col_stop]] of the compared area on the canvas.
-    f.create_dataset("scan_bbox", data=np.array([[s.start, s.stop] for s in bbox]))
-    f.attrs.update({
-        "scan": scan,
-        "init_recon_file": str(init_recon_file),
-        "wavelength_m": float(wavelength_m),
-        "detector_distance_m": float(det_dist_m),
-        "rpi_resolution_ratio": achieved_R,
-        "probe_fourier_radius_px": kp,
-        "n_obj_lowres": n_obj_lowres,
-        "object_pixel_size_m": object_pixel_size_m,
-        "probe_intensity": probe_intensity,
-        "stitch_illum_threshold": stitch_illum_threshold,
-        "stitch_min_weight": stitch_min_weight,
-        "stitch_phase_passes": stitch_phase_passes,
-        "stitch_fit_ramp": stitch_fit_ramp,
-        "registration_shift_px": reg_shift,
-    })
-for name, img in (("stitched_phase", np.angle(st_crop)), ("stitched_mag", np.abs(st_crop))):
-    tifffile.imwrite(recon_dir / f"{name}{run_tag}.tiff", gray_uint16(img))
+for method, res in stitch.items():
+    with h5py.File(recon_dir / f"rpi_stitched_{method}{run_tag}.h5", "w") as f:
+        # Same layout as a Pty-Chi recon_Niter*.h5 where it overlaps, so the readers in this
+        # repo (e.g. FRC_figs4paper.load_step_recon) open it as is. positions_px are the
+        # positions the frames were placed at, in the step-scan recon's convention.
+        f.create_dataset("object", data=res["object"][None].astype(np.complex64))
+        f.create_dataset("weight", data=res["weight"].astype(np.float32))
+        f.create_dataset("probe", data=probe_save.astype(np.complex64))
+        f.create_dataset("positions_px", data=(res["pos_tl"] - step_origin).astype(np.float32))
+        f.create_dataset("obj_pixel_size_m", data=np.float64(pixel_size_m))
+        f.create_dataset("frame_indices", data=frame_indices)
+        f.create_dataset("raw_frame_of_pos", data=frame_map[frame_indices])
+        f.create_dataset("phase_offset_rad", data=res["phase_offset"])
+        f.create_dataset("ramp_cycles_per_px", data=res["ramp"])
+        f.create_dataset("final_loss", data=final_loss)
+        f.create_dataset("noise_floor", data=noise_floor_all[frame_indices])
+        f.create_dataset("n_epochs", data=n_epochs_sel)
+        f.create_dataset("nonfinite", data=nonfinite)
+        f.create_dataset("frame_corr_stepscan", data=frame_corr)
+        # [[row_start, row_stop], [col_start, col_stop]] of the compared area on the canvas.
+        f.create_dataset("scan_bbox", data=np.array([[s.start, s.stop] for s in bbox]))
+        attrs = {
+            "scan": scan,
+            "method": method,
+            "init_recon_file": str(init_recon_file),
+            "wavelength_m": float(wavelength_m),
+            "detector_distance_m": float(det_dist_m),
+            "rpi_resolution_ratio": achieved_R,
+            "probe_fourier_radius_px": kp,
+            "n_obj_lowres_start": relax_schedule[0][1],
+            "n_obj_lowres_final": relax_schedule[-1][1],
+            "probe_intensity": probe_intensity,
+            "stitch_illum_threshold": stitch_illum_threshold,
+            "stitch_min_weight": stitch_min_weight,
+            "stitch_phase_passes": stitch_phase_passes,
+            "stitch_fit_ramp": stitch_fit_ramp,
+            "registration_shift_px": res["registration_shift_px"],
+        }
+        if method == "phasecorr":
+            f.create_dataset("pairs", data=pairs)
+            f.create_dataset("pair_kind", data=pair_kind)
+            f.create_dataset("pair_shift_px", data=pair_shift)
+            f.create_dataset("pair_quality", data=pair_quality)
+            f.create_dataset("pair_weight", data=pair_weight)
+            f.create_dataset("pair_resid_px", data=pair_resid)
+            attrs.update({
+                # Positions from the frames alone, moved as a whole onto the step-scan canvas.
+                "translation_px": translation,
+                "rms_vs_stepscan_px": np.sqrt((pos_diff ** 2).mean(axis=0)),
+                "affine_vs_stepscan": affine,
+                "raster_step_along_px": raster_steps.get(0, np.full(2, np.nan)),
+                "raster_step_across_px": raster_steps.get(1, np.full(2, np.nan)),
+                "register_min_overlap": register_min_overlap,
+                "register_exclude_px": register_exclude_px,
+                "register_window_px": register_window_px,
+                "register_min_corr": register_min_corr,
+                "register_resid_px": register_resid_px,
+                "register_prior_weight": register_prior_weight,
+            })
+        f.attrs.update(attrs)
+    for name, img in (("phase", np.angle(res["crop"])), ("mag", np.abs(res["crop"]))):
+        tifffile.imwrite(recon_dir / f"stitched_{method}_{name}{run_tag}.tiff", gray_uint16(img))
 print(f"results in {recon_dir}")
